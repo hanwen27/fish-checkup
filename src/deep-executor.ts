@@ -40,6 +40,7 @@ export interface DeepExecutor {
     signal: AbortSignal;
   }): Promise<{
     text: string;
+    toolCalls?: ToolCall[];
     inputTokens: number;
     outputTokens: number;
     costCny: number;
@@ -83,7 +84,14 @@ export function resolveCheckupHome(dataDir: string, homeDir?: string, botDir?: s
   return resolve(homeDir || process.env.COO_HOME || process.env.CORTICO_HOME || dataDir);
 }
 
-type IsolatedCase = { messages: Array<{ role: string; content: string }>; maxOutputTokens: number };
+type ToolCall = { name: string; arguments: Record<string, unknown> | string };
+
+type IsolatedCase = {
+  messages: Array<{ role: string; content: string }>;
+  maxOutputTokens: number;
+  tools?: Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
+  toolChoice?: 'auto' | 'required';
+};
 
 function sanitizeErrorDetail(status: number, raw?: unknown): string {
   const text = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
@@ -94,7 +102,7 @@ function sanitizeErrorDetail(status: number, raw?: unknown): string {
 export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { dataDir: string; homeDir?: string; botDir?: string }): DeepExecutor {
   const home = resolveCheckupHome(dataDir, homeDir, botDir);
   const capabilities = { isolated: true, noTools: true, noMemoryWrites: true, singleAttempt: true, hardLimits: true, usage: true, abort: true } as const;
-  const dataScope = '仅发送本次合成测试消息；无附加系统提示、工具、主会话或持久化记忆读写；单次请求，无重试。Token 按 UTF-8 字节保守预留；费用未知，0 仅为记账占位，不代表免费或费用上限。';
+  const dataScope = '仅发送本次合成测试消息及工具题的沙盒工具声明；无附加系统提示、工具执行、主会话或持久化记忆读写；单次请求，无重试。Token 按 UTF-8 字节保守预留；费用未知，0 仅为记账占位，不代表免费或费用上限。';
   function config() {
     let companion;
     try { companion = readJsonFile(join(home, 'companion', 'config.json')); } catch { throw Error('companion-config-unavailable'); }
@@ -168,7 +176,8 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
     const value = testCase as IsolatedCase;
     if (!Array.isArray(value?.messages) || !value.messages.length || value.messages.some((row) => !['system', 'user', 'assistant'].includes(row.role) || typeof row.content !== 'string')) throw Error('invalid-test-case');
     const outputTokens = value.maxOutputTokens;
-    const inputTokens = 256 + value.messages.reduce((total, row) => total + 16 + Buffer.byteLength(row.role + row.content, 'utf8'), 0);
+    const toolBytes = value.tools?.length ? Buffer.byteLength(JSON.stringify(value.tools), 'utf8') : 0;
+    const inputTokens = 256 + value.messages.reduce((total, row) => total + 16 + Buffer.byteLength(row.role + row.content, 'utf8'), 0) + toolBytes;
     if (!Number.isSafeInteger(outputTokens) || outputTokens < 1 || outputTokens > settings.maxTokens || inputTokens + outputTokens > settings.contextWindow) throw Error('reservation-or-context-unavailable');
     return { inputTokens, outputTokens, maxCostCny: 0 };
   }
@@ -188,7 +197,10 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
       const required = reserve(testCase, settings);
       if (required.inputTokens > reservation.inputTokens || required.outputTokens !== reservation.outputTokens || reservation.maxCostCny < 0) throw Error('reservation-or-context-unavailable');
       signal.throwIfAborted();
-      const msgs = (testCase as IsolatedCase).messages.map(({ role, content }) => ({ role, content }));
+      const tc = testCase as IsolatedCase;
+      const tools = tc.tools ?? [];
+      const hasTools = tools.length > 0;
+      const msgs = tc.messages.map(({ role, content }) => ({ role, content }));
       let headers: Record<string, string>;
       let payload: Record<string, unknown>;
       if (settings.protocol === 'anthropic') {
@@ -196,26 +208,33 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
         const turns = msgs.filter((m) => m.role !== 'system').map(({ role, content }) => ({ role: role === 'assistant' ? 'assistant' : 'user', content }));
         headers = { 'Content-Type': 'application/json', 'x-api-key': settings.secret, 'anthropic-version': '2023-06-01' };
         payload = { model: settings.model, max_tokens: required.outputTokens, ...(sysText ? { system: sysText } : {}), messages: turns };
+        if (hasTools) payload.tools = tools.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters }));
       } else if (settings.protocol === 'gemini') {
         const sysText = msgs.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
         const contents = msgs.filter((m) => m.role !== 'system').map(({ role, content }) => ({ role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] }));
         headers = { 'Content-Type': 'application/json', 'x-goog-api-key': settings.secret };
         payload = { ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}), contents, generationConfig: { maxOutputTokens: required.outputTokens } };
+        if (hasTools) payload.tools = [{ functionDeclarations: tools }];
       } else {
         const useCompletionCap = /^(?:o[134](?:-|$)|gpt-5)/i.test(settings.model.trim());
         headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.secret}` };
         payload = { model: settings.model, messages: msgs, stream: false };
         if (useCompletionCap) payload.max_completion_tokens = required.outputTokens;
         else payload.max_tokens = required.outputTokens;
+        if (hasTools) {
+          payload.tools = tools.map(({ name, description, parameters }) => ({ type: 'function', function: { name, description, parameters } }));
+          if (tc.toolChoice === 'auto') payload.tool_choice = 'auto';
+        }
       }
       const response = await fetch(settings.endpoint, {
         method: 'POST', redirect: 'error', signal, headers, body: JSON.stringify(payload),
       });
       const clientRejected = !response.ok && [400, 401, 403, 404].includes(response.status);
       let value: any;
+      let toolCalls: ToolCall[] = [];
       try { value = await response.json(); } catch {
         if (clientRejected) {
-          return { ok: false, text: '', inputTokens: 0, outputTokens: 0, costCny: 0, detail: sanitizeErrorDetail(response.status, '接口返回非 JSON 响应（请检查 Base URL 路径）') };
+          return { ok: false, text: '', inputTokens: 0, outputTokens: 0, costCny: 0, detail: sanitizeErrorDetail(response.status, '接口返回非 JSON 响应（请检查 Base URL 路径）'), ...(hasTools ? { toolCalls } : {}) };
         }
         throw Error('provider-response-invalid');
       }
@@ -224,24 +243,37 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
       let rawOut: unknown;
       if (settings.protocol === 'anthropic') {
         text = Array.isArray(value?.content) ? value.content.filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('') : undefined;
+        if (hasTools && Array.isArray(value?.content)) {
+          toolCalls = value.content.filter((block: any) => block?.type === 'tool_use' && typeof block.name === 'string')
+            .map((block: any) => ({ name: block.name, arguments: block.input ?? {} }));
+        }
         rawIn = value?.usage?.input_tokens;
         rawOut = value?.usage?.output_tokens;
       } else if (settings.protocol === 'gemini') {
         const parts = value?.candidates?.[0]?.content?.parts;
         text = Array.isArray(parts) ? parts.map((p: any) => p?.text ?? '').join('') : undefined;
+        if (hasTools && Array.isArray(parts)) {
+          toolCalls = parts.filter((part: any) => typeof part?.functionCall?.name === 'string')
+            .map(({ functionCall }: any) => ({ name: functionCall.name, arguments: functionCall.args ?? {} }));
+        }
         rawIn = value?.usageMetadata?.promptTokenCount;
         rawOut = value?.usageMetadata?.candidatesTokenCount;
       } else {
-        text = value?.choices?.[0]?.message?.content;
+        const message = value?.choices?.[0]?.message;
+        text = message?.content;
+        if (hasTools && Array.isArray(message?.tool_calls)) {
+          toolCalls = message.tool_calls.filter((call: any) => typeof call?.function?.name === 'string')
+            .map((call: any) => ({ name: call.function.name, arguments: call.function.arguments }));
+        }
         rawIn = value?.usage?.prompt_tokens;
         rawOut = value?.usage?.completion_tokens;
       }
       const inTok = Number.isSafeInteger(rawIn) && (rawIn as number) >= 0 ? (rawIn as number) : (clientRejected ? 0 : NaN);
       const outTok = Number.isSafeInteger(rawOut) && (rawOut as number) >= 0 ? (rawOut as number) : (clientRejected ? 0 : NaN);
-      const ok = response.ok && typeof text === 'string';
+      const ok = response.ok && (typeof text === 'string' || (hasTools && toolCalls.length > 0));
       const errMsg = value?.error?.message ?? value?.message ?? (typeof value?.error === 'string' ? value.error : '');
       const detail = ok ? undefined : (!response.ok ? sanitizeErrorDetail(response.status, errMsg) : '响应缺少有效文本内容');
-      return { ok, text: typeof text === 'string' ? text : '', inputTokens: inTok, outputTokens: outTok, costCny: 0, ...(detail ? { detail } : {}) };
+      return { ok, text: typeof text === 'string' ? text : '', inputTokens: inTok, outputTokens: outTok, costCny: 0, ...(detail ? { detail } : {}), ...(hasTools ? { toolCalls } : {}) };
     },
   };
 }

@@ -6,6 +6,15 @@ import { join, resolve } from 'node:path';
 import { DeepCheckup, deepReport, deepReportText } from '../src/deep-checkup.mjs';
 import { makeDeepCases, scoreDeepCase } from '../src/deep-cases.mjs';
 
+function successfulResponse(testCase) {
+  const response = { ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 };
+  if (!testCase.toolCheck) return response;
+  const { toolName, code, count } = testCase.expected;
+  return testCase.toolCheck.expectCall
+    ? { ...response, text: '', toolCalls: [{ name: toolName, arguments: { code, count } }] }
+    : { ...response, text: '你好！', toolCalls: [] };
+}
+
 function fixture(overrides = {}) {
   let count = 0;
   let saved;
@@ -17,7 +26,7 @@ function fixture(overrides = {}) {
   const executor = {
     inspect: () => structuredClone(info),
     reserve: (item) => ({ inputTokens: Buffer.byteLength(JSON.stringify(item.messages)) + 512, outputTokens: item.maxOutputTokens, maxCostCny: .005 }),
-    execute: async ({ testCase }) => { count += 1; return { ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 }; },
+    execute: async ({ testCase }) => { count += 1; return successfulResponse(testCase); },
     ...overrides,
   };
   const engine = new DeepCheckup({ executor, save: (value) => { saved = value; } });
@@ -31,9 +40,12 @@ function launch(engine, options) {
 
 test('synthetic checks distinguish in-request facts from persistent memory and score exact JSON', () => {
   const cases = makeDeepCases('stable-test-seed');
-  assert.equal(cases.length, 20);
+  assert.equal(cases.length, 23);
   assert.equal(cases.filter((item) => item.group === 'context').length, 9);
-  for (const item of cases) assert.equal(scoreDeepCase(item, JSON.stringify(item.expected)).outcome, 'pass');
+  for (const item of cases) {
+    const { text, toolCalls } = successfulResponse(item);
+    assert.equal(scoreDeepCase(item, text, toolCalls).outcome, 'pass');
+  }
   assert.equal(scoreDeepCase(cases[0], '```json\n{}\n```').outcome, 'fail');
   assert.equal(scoreDeepCase(cases[0], JSON.stringify({ ...cases[0].expected, extra: true })).outcome, 'fail');
   assert.equal(scoreDeepCase(cases[0], null).outcome, 'invalid');
@@ -108,15 +120,15 @@ test('completed run persists only redacted evidence and keeps untested memory ex
   const { engine, count, saved } = fixture();
   assert.equal(launch(engine).ok, true);
   await engine.task;
-  assert.equal(count(), 20);
+  assert.equal(count(), 23);
   assert.equal(engine.run.state, 'completed');
-  assert.equal(engine.run.usage.inputTokens, 2000);
-  assert.equal(engine.run.usage.outputTokens, 200);
+  assert.equal(engine.run.usage.inputTokens, 2300);
+  assert.equal(engine.run.usage.outputTokens, 230);
   assert.equal(engine.run.unsettled, null);
   const serialized = JSON.stringify(saved());
   assert.doesNotMatch(serialized, /archive_code|唯一有效记录|rule_fixture|messages|"text"/);
   const report = deepReport(engine.run);
-  assert.equal(report.groups.length, 4);
+  assert.equal(report.groups.length, 5);
   assert.ok(report.groups.every((item) => item.outcome === 'observed-pass' && item.confidence === 'limited'));
   assert.ok(report.untested.some((item) => item.includes('持久记忆')));
   assert.equal(report.memoryScope.testedMemorySystemCount, 0);
@@ -191,11 +203,11 @@ test('a single failed billable attempt does not abort remaining cases, while 3 c
     execute: async ({ testCase }) => {
       calls += 1;
       if (calls === 2) return { ok: false, text: 'private provider error', inputTokens: 80, outputTokens: 0, costCny: .002 };
-      return { ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 };
+      return successfulResponse(testCase);
     },
   });
   launch(single); await single.task;
-  assert.equal(calls, 20);
+  assert.equal(calls, 23);
   assert.equal(single.run.state, 'completed');
   assert.equal(single.run.results[1].outcome, 'invalid');
   assert.equal(single.run.results[2].outcome, 'pass');
@@ -227,7 +239,7 @@ test('config changes between requests pause before any additional charge', async
   const f = fixture();
   f.executor.execute = async ({ testCase }) => {
     f.info.fingerprint = 'changed-during-run';
-    return { ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 };
+    return successfulResponse(testCase);
   };
   launch(f.engine); await f.engine.task;
   assert.equal(f.engine.run.requests, 1);
@@ -240,11 +252,11 @@ test('single executor cap violation skips only that case unless total budget is 
     execute: async ({ testCase }) => {
       calls += 1;
       if (calls === 1) return { ok: true, text: '{}', inputTokens: 100, outputTokens: 600, costCny: .001 };
-      return { ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 };
+      return successfulResponse(testCase);
     },
   });
   launch(isolated); await isolated.task;
-  assert.equal(calls, 20);
+  assert.equal(calls, 23);
   assert.equal(isolated.run.state, 'completed');
   assert.equal(isolated.run.results[0].outcome, 'invalid');
   assert.equal(isolated.run.results[0].reason, 'executor-limit-violation');

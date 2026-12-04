@@ -1,6 +1,7 @@
 /** Read-only operational diagnostics. Only aggregate, whitelisted fields leave this module. */
 import { openSync, closeSync, fstatSync, readSync, readdirSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
+import { collectWorkspaceWeight } from './mental-checkup.mjs';
 
 const DAY = 86400000;
 const LIMITS = { bytes: 8 * 1024 * 1024, lines: 20000, runs: 256, toolLines: 1000, toolBytes: 256 * 1024 };
@@ -229,12 +230,20 @@ export function buildMemoryReport(snapshot, { inventory = null, activity = null 
     testedImplementations: 0, limitations: ['此页为只读观察，不写入测试记忆、不额外调用模型。'] };
 }
 
-export function collectPassiveDiagnostics({ dataDir, snapshot, contextWindow, inventory, timezone, now = Date.now(), sampleDays = 7 }) {
+export function collectPassiveDiagnostics({ dataDir, snapshot, contextWindow, inventory, timezone, workspaceDir = null, now = Date.now(), sampleDays = 7 }) {
   const until = now; const since = until - Math.min(90, Math.max(1, sampleDays)) * DAY;
   const source = readBoundedJsonl(join(dataDir, 'usage.jsonl'));
   const { records, ...quality } = normalizeUsage(source.rows, { since, until });
   const activity = collectToolActivity(dataDir, { since, until });
   const usage = buildTokenReport(records, { timezone, since, until, source: { state: source.state, limited: source.limited, bad: source.bad, ...quality } });
+  const primaryCount = records.filter((r) => r.role === 'main' && r.purpose !== 'diagnostic' && !r.world).length;
+  const totalCalls = activity.rows.reduce((sum, row) => sum + (Number(row.calls) || 0), 0);
+  const totalFailures = activity.rows.reduce((sum, row) => sum + (Number(row.failures) || 0), 0);
+  const toolHealth = primaryCount < 20 || activity.state !== 'ready'
+    ? { status: 'insufficient', primaryCount, totalCalls, totalFailures, message: '主会话样本或工具活动记录不足，暂不评价工具稳定性。' }
+    : totalCalls === 0 ? { status: 'no-tool-calls', primaryCount, totalCalls, totalFailures, message: '尚无工具调用记录；可自愿进行深度体检中的工具调用沙盒体测。' }
+      : totalCalls >= 5 && totalFailures / totalCalls >= 0.3 ? { status: 'high-failure-rate', primaryCount, totalCalls, totalFailures, message: '近期工具调用失败比例偏高，可检查失败记录并进行沙盒体测。' }
+        : { status: 'ok', primaryCount, totalCalls, totalFailures, message: '现有工具活动记录未显示明显高失败比例。' };
   const pluginLabels = {};
   if (['read', 'ready'].includes(inventory?.status) && Array.isArray(inventory?.rows)) {
     for (const row of inventory.rows) {
@@ -242,14 +251,15 @@ export function collectPassiveDiagnostics({ dataDir, snapshot, contextWindow, in
       if (row?.name && row?.label) pluginLabels[String(row.name)] = String(row.label);
     }
   }
-  return { version: '1.2.1', method: 'passive-1', generatedAt: now, sampleDays, usage, activity, pluginLabels,
+  return { version: '1.3.0', method: 'passive-1', generatedAt: now, sampleDays, usage, activity, pluginLabels,
     memory: buildMemoryReport(snapshot, { inventory, activity }), context: buildContextReport(records, snapshot, { contextWindow, since, until }),
+    prefixWeight: workspaceDir ? collectWorkspaceWeight(workspaceDir, inventory, 'zh') : null, toolHealth,
     disclosure: '本页只读本机已有记录，不额外调用模型，不写入正式记忆。所展示的是采样范围内的已知统计；缺报、读取失败和范围上限均披露，页面不自动调整配置。' };
 }
 
 export function passiveReportText(report) {
   const { usage: u, context: c, memory: m, activity: a } = report;
-  return ['鱼鱼体检 1.2.1 · 日常被动诊断', report.disclosure,
+  return ['鱼鱼体检 1.3.0 · 日常被动诊断', report.disclosure,
     `窗口：${new Date(u.since).toISOString()} — ${new Date(u.until).toISOString()}；时区 ${u.timezone}`,
     `Token：${u.summary}`, `已知输入 ${u.inputKnown ? u.input : '未知'}；已知输出 ${u.outputKnown ? u.output : '未知'}；已知合计 ${u.inputKnown + u.outputKnown ? u.knownTotal : '未知'}；记录 ${u.requests}；完整计量 ${u.complete}`,
     `读取状态 ${u.state}；采样截断 ${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；时间无效 ${u.source.invalidTime}；去重 ${u.source.duplicates}`, u.limits,

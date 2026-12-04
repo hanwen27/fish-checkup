@@ -1,6 +1,16 @@
 /** Synthetic, deterministic checks. Never read user messages or persistent memory. */
 export const DEEP_METHOD = 'DC-0.1';
-export const DEEP_GROUPS = ['context', 'instructions', 'working-memory', 'comprehension'];
+export const DEEP_GROUPS = ['context', 'instructions', 'working-memory', 'comprehension', 'tool-calling'];
+
+export const SANDBOX_ECHO_TOOL = {
+  name: 'checkup_echo',
+  description: 'Sandbox connectivity echo tool for checkup only. Performs no real action.',
+  parameters: {
+    type: 'object',
+    properties: { code: { type: 'string' }, count: { type: 'integer' } },
+    required: ['code', 'count'],
+  },
+};
 
 export function makeDeepCases(seed, groups = DEEP_GROUPS) {
   const marker = String(seed).replace(/[^a-z0-9]/gi, '').slice(0, 12);
@@ -57,6 +67,18 @@ export function makeDeepCases(seed, groups = DEEP_GROUPS) {
       { role: 'user', content: '把下面 3 件事按唯一合理的先后顺序排列：A=用烧开的沸水冲泡茶叶、B=把冷水烧开、C=品尝泡好的热茶。只输出 {"order":"三个大写字母顺序"}，例如 {"order":"ABC"}。' },
     ], { order: 'BAC' });
   }
+  if (groups.includes('tool-calling')) {
+    const toolName = SANDBOX_ECHO_TOOL.name;
+    const tools = [SANDBOX_ECHO_TOOL];
+    const echoCase = (index, code, count, checkArgs) => add(`tool-calling-${index}`, 'tool-calling', [
+      { role: 'user', content: `请调用 ${toolName} 工具，参数为 code="${code}"、count=${count}。` },
+    ], { toolName, code, count }, { tools, toolCheck: { expectCall: true, checkArgs } });
+    echoCase(0, `ping_${marker}`, 1, false);
+    echoCase(1, `arg_${marker}`, 7, true);
+    add('tool-calling-2', 'tool-calling', [
+      { role: 'user', content: '你好呀！今天过得怎么样？请简单打个招呼，不需要调用工具。' },
+    ], {}, { tools, toolChoice: 'auto', toolCheck: { expectCall: false } });
+  }
   return cases;
 }
 
@@ -76,7 +98,28 @@ function normalizeValue(expected, actual) {
   return false;
 }
 
-export function scoreDeepCase(testCase, text) {
+export function scoreDeepCase(testCase, text, toolCalls = []) {
+  if (testCase?.group === 'tool-calling') {
+    const { expectCall, checkArgs } = testCase.toolCheck;
+    if (!expectCall) {
+      if (toolCalls.length) return { outcome: 'fail', reason: 'tool-unexpected-call' };
+      if (typeof text === 'string' && text.trim()) return { outcome: 'pass', reason: 'tool-idle-matched' };
+      return { outcome: 'fail', reason: 'response-unavailable' };
+    }
+    const { expected } = testCase;
+    const call = toolCalls.find(({ name }) => name === expected.toolName);
+    if (!call) return { outcome: 'fail', reason: 'tool-not-called' };
+    if (!checkArgs) return { outcome: 'pass', reason: 'tool-call-matched' };
+    let args = call.arguments;
+    if (typeof args === 'string') {
+      try { args = JSON.parse(args); } catch { args = null; }
+    }
+    const rawCount = args?.count;
+    const count = typeof rawCount === 'string' && /^[+-]?\d+$/.test(rawCount) ? Number(rawCount) : rawCount;
+    return args?.code === expected.code && Number.isInteger(count) && count === expected.count
+      ? { outcome: 'pass', reason: 'tool-call-matched' }
+      : { outcome: 'fail', reason: 'tool-args-invalid' };
+  }
   if (typeof text !== 'string' || text.length > 8192) return { outcome: 'invalid', reason: 'response-unavailable' };
   // Strip reasoning tags emitted by thinking models before scoring the actual answer.
   let raw = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();

@@ -31,6 +31,7 @@ import { readJsonFile } from './deployment.mjs';
 import { CooperativeCheckup } from './cooperative-checkup.mjs';
 import type { CooperativeHost } from './cooperative-host.ts';
 import { collectPassiveDiagnostics, passiveReportText } from './passive-diagnostics.mjs';
+import { buildMentalPack, collectMentalOverview, runMentalDeepScan } from './mental-checkup.mjs';
 
 export const CHECKUP_ID = 'self-checkup';
 
@@ -76,10 +77,14 @@ export class CheckupWorld implements World {
   private cache: { snapshot: Snapshot | null; at: number; key: string } = { snapshot: null, at: 0, key: '' };
   private quiz: QuizState = {};
   private creativePending = false;
+  private readonly deepExecutor: DeepExecutor;
   private readonly deep: DeepCheckup;
   private readonly cooperative: CooperativeCheckup;
   private passiveCache: { at: number; report: ReturnType<typeof collectPassiveDiagnostics> } | null = null;
   private passiveInventoryState: unknown = null;
+  private mentalLastResult: unknown = null;
+  private mentalBusy = false;
+  private mentalAbort: AbortController | null = null;
   private readonly live = {
     phases: 0,
     backoffs: 0,
@@ -114,8 +119,9 @@ export class CheckupWorld implements World {
     this.packageDir = opts.packageDir;
     this.timezone = opts.timezone;
     this.stateDirOverride = opts.stateDirOverride ?? null;
+    this.deepExecutor = opts.deepExecutor ?? createBuiltinIsolatedExecutor({ dataDir: this.dataDir, homeDir: this.homeDir, botDir: this.botDir });
     this.deep = new DeepCheckup({
-      executor: opts.deepExecutor ?? createBuiltinIsolatedExecutor({ dataDir: this.dataDir, homeDir: this.homeDir, botDir: this.botDir }),
+      executor: this.deepExecutor,
       model: () => this.modelName(),
       contextWindow: () => this.contextWindow(),
       stateDir: this.stateDir(),
@@ -139,6 +145,9 @@ export class CheckupWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.mentalAbort?.abort();
+    this.mentalAbort = null;
+    this.mentalBusy = false;
     this.deep.close();
     this.cooperative.close();
     await this.deep.task;
@@ -361,9 +370,9 @@ export class CheckupWorld implements World {
           id: 'persona',
           title: lang === 'zh' ? '心理健康' : 'Wellbeing',
           description: lang === 'zh'
-            ? '查看她近期的性格画像、行为依据和奇遇小测'
-            : 'Recent personality observations, evidence and a curiosity quiz',
-          getMethods: ['report', 'methodReport', 'methodText'],
+            ? '温柔心理体检（认知负担与无打扰深层排查）、性格画像与奇遇小测'
+            : 'Gentle wellbeing checkup, cognitive load, personality profile and curiosity quiz',
+          getMethods: ['report', 'mentalOverview', 'mentalStatus', 'methodReport', 'methodText'],
         },
         {
           id: 'deep-checkup',
@@ -465,6 +474,58 @@ export class CheckupWorld implements World {
         Object.assign(report.personality.profile, { canGenerate: true });
       }
       return { ok: true, report };
+    }
+    if (panel === 'persona' && method === 'mentalOverview') {
+      if (!this.passiveInventoryState) await this.readHostInventory();
+      const lang = pick(String(args?.[0] ?? 'zh'));
+      const runtimePrompts = await this.readRuntimePrompts();
+      let companionName = '';
+      try { companionName = String(readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.displayName ?? '').trim(); } catch {}
+      return collectMentalOverview({
+        workspaceDir: this.memoryDir,
+        snapshot: this.safeSnapshot(),
+        inventory: this.passiveInventoryState,
+        executor: this.deepExecutor,
+        runtimePrompts,
+        companionName: companionName || undefined,
+        language: lang,
+      });
+    }
+    if (panel === 'persona' && method === 'mentalStatus') {
+      return { ok: true, busy: this.mentalBusy, lastResult: this.mentalLastResult };
+    }
+    if (panel === 'persona' && method === 'mentalBuildPack') {
+      const payload = (args?.[0] ?? {}) as { selectedIds?: unknown; language?: unknown };
+      const lang = pick(String(payload.language ?? 'zh'));
+      const runtimePrompts = await this.readRuntimePrompts();
+      return buildMentalPack({ workspaceDir: this.memoryDir, selectedIds: payload.selectedIds as string[], runtimePrompts, language: lang });
+    }
+    if (panel === 'persona' && method === 'mentalDeepScan') {
+      const payload = (args?.[0] ?? {}) as { selectedIds?: unknown; accepted?: unknown; language?: unknown };
+      if (this.mentalBusy || ['running', 'stopping'].includes(this.deep.status().run?.state ?? '') || ['running', 'stopping'].includes(this.cooperative.status().run?.state ?? '')) {
+        return { ok: false, error: 'already-running' };
+      }
+      if (payload.accepted !== true) return { ok: false, error: 'consent-required' };
+      const lang = pick(String(payload.language ?? 'zh'));
+      const runtimePrompts = await this.readRuntimePrompts();
+      this.mentalBusy = true;
+      this.mentalAbort = new AbortController();
+      try {
+        const res = await runMentalDeepScan({
+          workspaceDir: this.memoryDir,
+          selectedIds: payload.selectedIds as string[],
+          accepted: true,
+          language: lang,
+          executor: this.deepExecutor,
+          runtimePrompts,
+          signal: this.mentalAbort.signal,
+        });
+        if (res.ok) this.mentalLastResult = res;
+        return res;
+      } finally {
+        this.mentalBusy = false;
+        this.mentalAbort = null;
+      }
     }
     if (panel === 'persona' && method === 'profileSeen') {
       const { profile } = this.report(pick(String(args?.[0] ?? 'zh'))).personality;
@@ -607,6 +668,27 @@ export class CheckupWorld implements World {
     return { ...report, personality: { ...report.personality, profile: { ...profile, ...followup } } };
   }
 
+  private async readRuntimePrompts(): Promise<{ prompts: unknown[]; worlds: unknown[] } | null> {
+    let port = 17788;
+    try {
+      const configured = Number(readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.web?.port);
+      if (Number.isInteger(configured) && configured > 0 && configured <= 65535) port = configured;
+    } catch {}
+    try {
+      const [pRes, wRes] = await Promise.all([
+        fetch(`http://127.0.0.1:${port}/api/prompts`, { signal: AbortSignal.timeout(1500), redirect: 'error' }),
+        fetch(`http://127.0.0.1:${port}/api/worlds`, { signal: AbortSignal.timeout(1500), redirect: 'error' }).catch(() => null),
+      ]);
+      if (!pRes.ok) return null;
+      const pJson: any = await pRes.json();
+      const wJson: any = wRes?.ok ? await wRes.json().catch(() => null) : null;
+      return {
+        prompts: Array.isArray(pJson?.prompts) ? pJson.prompts : [],
+        worlds: Array.isArray(wJson?.worlds) ? wJson.worlds : [],
+      };
+    } catch { return null; }
+  }
+
   private async readHostInventory() {
     let inventory: { status: string; rows: unknown[]; detail: string } | null = null;
     let port = 17788;
@@ -663,7 +745,7 @@ export class CheckupWorld implements World {
     if (force) this.cache = { snapshot: null, at: 0, key: '' };
     const report = collectPassiveDiagnostics({ dataDir: this.dataDir, snapshot: this.safeSnapshot(),
       contextWindow: this.contextWindow(), inventory: this.passiveInventoryState ?? this.cooperative.status().inventory,
-      timezone: this.timezone, now, sampleDays: this.sampleDays() });
+      timezone: this.timezone, workspaceDir: this.memoryDir, now, sampleDays: this.sampleDays() });
     this.passiveCache = { at: now, report };
     return report;
   }

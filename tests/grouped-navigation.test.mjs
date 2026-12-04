@@ -88,6 +88,10 @@ test('original mental health panel still renders its profile and quiz with the g
   const { accepted } = await call(SUBMIT_TOOL, { batch: 1, answers: [{ id: items[0].id, option: items[0].options[0].key }] });
   assert.equal(accepted, 1);
   await ui.panels.persona.mount(ctx);
+  assert.deepEqual(nodes(ctx.root).filter(node => node.className === 'sc-group-tab').map(node => node.textContent), ['心理体检', '性格侧写']);
+  assert.match(ctx.root.textContent, /无打扰深层心理与提示词排查|认知负担/);
+  assert.doesNotMatch(ctx.root.textContent, /读取失败:|页面暂时无法加载|undefined|NaN/);
+  await click(button(ctx.root, '性格侧写'));
   assert.match(ctx.root.textContent, /性格/); assert.match(ctx.root.textContent, /奇遇/);
   assert.match(ctx.root.textContent, /等第二批收齐/);
   assert.doesNotMatch(ctx.root.textContent, /读取失败:|页面暂时无法加载|undefined|NaN/);

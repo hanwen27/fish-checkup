@@ -8,7 +8,7 @@ const marker = '\nexport default {';
 const source = readFileSync(new URL('src/grouped-webui.mjs', root), 'utf8').replace('export function', 'function');
 const definition = `
 const groupedViews = {
-  hardware: makePanel(renderHardware), persona: makePanel(renderPersona), method: makePanel(renderMethod),
+  hardware: makePanel(renderHardware), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
   'deep-checkup': makeDeepCheckupPanel(), tokens: makePassivePanel('tokens'),
   'memory-coverage': makePassivePanel('memory'), 'context-fit': makePassivePanel('context')
 };

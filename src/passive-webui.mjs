@@ -147,6 +147,10 @@ export function makePassivePanel(view) {
       hero.append(heroTop, heroDesc, heroChips);
       body.append(hero);
 
+      if (data.toolHealth && ['no-tool-calls', 'high-failure-rate'].includes(data.toolHealth.status)) {
+        body.append(box(data.toolHealth.message, true));
+      }
+
       // 2. 四项高含金量核心指标
       const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
       kpiGrid.append(
@@ -187,6 +191,23 @@ export function makePassivePanel(view) {
         wall.append(itemCard);
       }
       body.append(card('记忆来源与近期活跃', wall, '只展示本地原生存储与已识别的记忆类扩展，不含无关插件。'));
+
+      if (data.prefixWeight?.ok) {
+        const pw = data.prefixWeight;
+        const pwWrap = el('div', 'sc-pass-bars');
+        for (const item of pw.items ?? []) {
+          const line = el('div', 'sc-pass-bar-row');
+          line.append(el('span', '', item.label));
+          const track = el('div', 'sc-pass-track');
+          const fill = el('div', 'sc-pass-fill');
+          fill.style.width = `${Math.max(0, Math.min(100, item.pct ?? 0))}%`;
+          track.append(fill);
+          const val = el('span', '', `${formatTokenCompact(item.estTokens)} tok · ${item.pct}%`);
+          line.append(track, val);
+          pwWrap.append(line);
+        }
+        body.append(card(`常驻前缀体量估算 · ${formatTokenCompact(pw.totalEstTokens)} tok（${pw.levelLabel ?? ''}）`, pwWrap, '纯本地只读估算，助你一眼看清系统提示与记忆各板块占比；细节排查请看「心理健康 → 心理体检」。'));
+      }
 
       if (m.telemetry) {
         const t = m.telemetry;

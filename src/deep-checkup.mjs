@@ -13,7 +13,7 @@ const CAPABILITIES = ['isolated', 'noTools', 'noMemoryWrites', 'singleAttempt', 
 export const DEEP_DISCLOSURE = [
   '数据发送与隐私：合成测试材料与执行器声明的完整提示内容会发送给所选模型服务方；本版不读取真实对话或用户记忆。请先核对下方发送范围。服务方如何处理和保留数据，以其自身规则为准，本插件不作不留存承诺。',
   'Token 与运行占用：启动后会真实消耗所选模型的 Token 与账号额度，失败或停止的请求也可能有消耗。预检显示的是预留上限，耗时是估计；未回报用量不会记为零。运行中请勿切换模型或配置。',
-  '隔离与副作用边界：仅在执行器已声明且能强制执行独立测试、禁止工具及记忆写入、用量上限与停止能力时才允许启动；能力缺失则禁用。本版不写入持久记忆，不调用工具，不自动重试，不测试真实交接。',
+  '隔离与副作用边界：仅在执行器已声明且能强制执行独立测试、禁止执行工具及写入记忆、用量上限与停止能力时才允许启动；能力缺失则禁用。工具题只发送沙盒工具声明并记录判分，不执行调用，不自动重试，不测试真实交接。',
   '记忆检测对象：本版未检测 COO 原生记忆，也未识别或检测任何第三方记忆插件；未读取安装与启用清单，不能据此判断用户是否安装了插件。会话内事实更新仅为模型合成消息测试，不代表记忆系统的录入、召回或跨会话保存。',
   '停止与异常：停止只阻止后续请求，已发送的请求可能继续完成并消耗 Token；关闭页面不会停止任务。达到运行保护上限、用量缺失或配置变化时停止后续请求；仍有未回报用量时禁止开始下一轮。',
   '结果用途与记录：结论只描述本次模型、配置和少量合成样本，不保证日常使用表现，不直接推荐修改上下文或记忆插件。字符档不是 Token 窗口。仅在本插件数据目录保留最近一轮题号、判定与运行计量，不保存原始提示、回答或真实用户内容；导出文件请自行妥善保管。',
@@ -88,10 +88,21 @@ const GROUP_READINGS = {
     action: '先查看上方具体失分题，再决定是否需要调整系统提示或更换更强的推理模型。',
     passAction: '日常理解与逻辑清晰度表现良好，保持当前配置即可。',
   },
+  'tool-calling': {
+    name: '工具调用',
+    purpose: '检查模型能否按要求调用沙盒工具、填写准确参数，并在日常问候时直接回答。',
+    pass: '本次 3 道题均通过，模型正确选择了是否调用工具，并传入了预期参数。',
+    fail: '本次出现漏调、误调、参数错误或缺少有效回复。',
+    action: '查看具体失分原因，并在相同模型和配置下复测。',
+    passAction: '当前配置下的基础工具调用检查已通过。',
+  },
 };
 const RESULT_REASONS = {
   'exact-match': '字段及内容与预期一致', 'value-or-format': '字段、内容或格式与预期不一致',
   format: '未返回可判读的 JSON 格式', 'response-unavailable': '响应不可判读',
+  'tool-call-matched': '调用了预期工具，并满足本题参数要求', 'tool-idle-matched': '直接回复且未调用工具',
+  'tool-unexpected-call': '在无需工具时发起了调用', 'tool-not-called': '未调用预期工具',
+  'tool-args-invalid': '工具参数与预期不一致',
   'usage-unavailable': '用量未回报，本项不参与能力判定', 'executor-limit-violation': '执行器超出预留上限，本项无效',
   cancelled: '请求被停止，本项无效', 'request-failed': '请求执行失败，本项无效', 'request-timeout': '请求超时，本项无效',
 };
@@ -146,7 +157,7 @@ export function deepReport(run, inventory = null) {
       const rows = run.results.filter((row) => row.group === 'context' && row.lengthLabel === label);
       return { label, samples: rows.map(({ position, outcome, reason }) => ({ position, outcome, reason })) };
     }),
-    untested: ['COO 原生记忆链路', '第三方持久记忆插件录入/召回/清理', '真实自动交接', '工具流程', '模型普遍智力'],
+    untested: ['COO 原生记忆链路', '第三方持久记忆插件录入/召回/清理', '真实自动交接', '真实工具执行流程', '模型普遍智力'],
     limitations: ['每档每位置样本有限，不能据此推荐上下文长度。', '仅适用于当前题集与配置，不能生成硬件或心理健康总分。',
       '合成角色消息由执行器构造，不是实际交接或插件记忆操作。', '未保存原始提示、响应或真实用户内容。'],
   };
@@ -231,7 +242,7 @@ export class DeepCheckup {
     if (this.run?.unsettled) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['previous-usage-unsettled'] };
     const groups = options.groups ?? DEEP_GROUPS;
     if (!Array.isArray(groups) || !groups.length || groups.length > DEEP_GROUPS.length || new Set(groups).size !== groups.length || groups.some((group) => !DEEP_GROUPS.includes(group))) return { ok: false, error: 'invalid-groups' };
-    const limits = { maxRequests: 20, maxInputTokens: 160000, maxOutputTokens: 16384, maxCostCny: 2, ...options.limits };
+    const limits = { maxRequests: 25, maxInputTokens: 160000, maxOutputTokens: 16384, maxCostCny: 2, ...options.limits };
     if (!integer(limits.maxRequests) || limits.maxRequests < 1 || limits.maxRequests > 40
       || !integer(limits.maxInputTokens) || limits.maxInputTokens < 1 || limits.maxInputTokens > 1000000
       || !integer(limits.maxOutputTokens) || limits.maxOutputTokens < 1 || limits.maxOutputTokens > 16384
@@ -318,7 +329,7 @@ export class DeepCheckup {
       let score = { outcome: 'invalid', reason: 'usage-unavailable' };
       if (metered) score = exceeded ? { outcome: 'invalid', reason: 'executor-limit-violation' }
         : response.ok !== true ? { outcome: 'invalid', reason: cancelled ? 'cancelled' : 'request-failed' }
-          : timedOut ? { outcome: 'invalid', reason: 'request-timeout' } : scoreDeepCase(testCase, response.text);
+          : timedOut ? { outcome: 'invalid', reason: 'request-timeout' } : scoreDeepCase(testCase, response.text, response.toolCalls ?? []);
       const caseDetail = typeof response?.detail === 'string' && response.detail.trim() ? response.detail.trim().slice(0, 180) : undefined;
       this.run.results.push({ id: testCase.id, group: testCase.group, lengthLabel: testCase.lengthLabel ?? null, position: testCase.position ?? null, ...score, ...(caseDetail ? { detail: caseDetail } : {}) });
       if (caseDetail) this.run.reasonDetail = caseDetail;

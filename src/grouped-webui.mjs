@@ -1,7 +1,7 @@
 /** Navigation within one COO panel; all transport stays on the parent panel. */
 let groupedPanelSerial = 0;
 export function makeGroupedPanel(baseId, panels) {
-  let remembered = baseId;
+  let remembered = baseId === 'persona' ? 'mental-checkup' : baseId;
   return { async mount(ctx) {
     if (ctx.signal?.aborted) return;
     const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
@@ -15,16 +15,18 @@ export function makeGroupedPanel(baseId, panels) {
     const toolbar = el('div', 'sc-group-toolbar');
     const tabs = el('nav', 'sc-group-tabs');
     tabs.setAttribute('role', 'tablist');
-    tabs.setAttribute('aria-label', zh ? '运行健康检查项' : 'Operational health views');
+    tabs.setAttribute('aria-label', baseId === 'persona' ? (zh ? '心理健康检查项' : 'Wellbeing views') : (zh ? '运行健康检查项' : 'Operational health views'));
     const content = el('div', 'sc-group-content'); content.id = `${id}-content`;
     const help = el('button', 'sc-deep-button sc-group-help', zh ? '方法说明' : 'Method');
     help.type = 'button'; help.id = `${id}-help`; help.setAttribute('aria-controls', content.id);
     const buttons = new Map();
-    if (baseId === 'hardware') {
-      for (const [key, label] of [
-        ['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'],
-        ['memory-coverage', zh ? '记忆状态' : 'Memory status']
-      ]) {
+    const tabEntries = baseId === 'hardware'
+      ? [['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'], ['memory-coverage', zh ? '记忆状态' : 'Memory status']]
+      : baseId === 'persona'
+        ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '性格侧写' : 'Persona profile']]
+        : null;
+    if (tabEntries) {
+      for (const [key, label] of tabEntries) {
         const button = el('button', 'sc-group-tab', label); button.type = 'button';
         button.id = `${id}-${key}`; button.setAttribute('role', 'tab');
         button.setAttribute('aria-controls', content.id); button.dataset.view = key;
@@ -47,7 +49,7 @@ export function makeGroupedPanel(baseId, panels) {
       help.setAttribute('aria-pressed', String(isHelp));
       for (const [view, button] of buttons) button.setAttribute('aria-selected', String(view === key));
       const mountRoot = el('div', 'sc-group-body');
-      if (baseId === 'hardware' || isHelp) {
+      if (tabEntries || isHelp) {
         mountRoot.setAttribute('role', 'tabpanel');
         mountRoot.setAttribute('aria-labelledby', isHelp ? help.id : buttons.get(key).id);
       }
