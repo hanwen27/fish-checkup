@@ -1,32 +1,51 @@
 /* MENTAL_STYLE_START */
 .sc-mental-root { display:flex; flex-direction:column; gap:16px; color:var(--sc-fg); }
 
-/* Hero Stage with Heart-Pulse Emblem */
+/* Hero Stage with Heart-Pulse Emblem (1.3.0 spacious silhouette + 1.4.x dual-theme tokens) */
 .sc-mental-stage {
   border-radius:14px; border:1px solid var(--sc-line);
-  border-left:3px solid var(--sc-ok-fg);
-  background:radial-gradient(circle at 10% 18%, var(--sc-ok-bg), transparent 55%), var(--sc-bg-soft);
+  border-left:3px solid var(--sc-accent);
+  background:radial-gradient(circle at 10% 18%, color-mix(in srgb, var(--sc-accent) 9%, transparent), transparent 55%), var(--sc-bg-soft);
   padding:20px 22px; display:flex; flex-direction:column; gap:14px;
 }
-.sc-mental-stage.sc-mental-stage-warn {
-  border-left-color:var(--sc-warn-fg);
+.sc-mental-stage.sc-mental-stage-warm {
+  border-left-color:var(--sc-warm);
   background:radial-gradient(circle at 10% 18%, var(--sc-warn-bg), transparent 55%), var(--sc-bg-soft);
 }
+.sc-mental-stage.sc-mental-stage-strain {
+  border-left-color:var(--sc-strain);
+  background:radial-gradient(circle at 10% 18%, var(--sc-bad-bg), transparent 55%), var(--sc-bg-soft);
+}
+.sc-mental-stage.sc-mental-stage-muted {
+  border-left-color:var(--sc-line);
+  background:var(--sc-bg-soft);
+}
 .sc-mental-stage-top { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }
-.sc-mental-stage-left { display:flex; align-items:flex-start; gap:14px; flex:1; min-width:240px; }
+.sc-mental-stage-left { display:flex; align-items:flex-start; gap:14px; flex:1 1 360px; min-width:0; }
 .sc-mental-orb {
   width:46px; height:46px; border-radius:12px; flex:0 0 auto;
   display:flex; align-items:center; justify-content:center;
-  background:var(--sc-ok-bg); color:var(--sc-ok-fg);
+  background:color-mix(in srgb, var(--sc-accent) 14%, transparent); color:var(--sc-accent);
+  border:1px solid color-mix(in srgb, var(--sc-accent) 26%, transparent);
 }
-.sc-mental-stage-warn .sc-mental-orb {
-  background:var(--sc-warn-bg); color:var(--sc-warn-fg);
+.sc-mental-stage-warm .sc-mental-orb {
+  background:var(--sc-warn-bg); color:var(--sc-warm); border-color:var(--sc-warn-bd);
+}
+.sc-mental-stage-strain .sc-mental-orb {
+  background:var(--sc-bad-bg); color:var(--sc-strain); border-color:var(--sc-bad-bd);
+}
+.sc-mental-stage-muted .sc-mental-orb {
+  background:var(--sc-tint-1); color:var(--sc-dim); border-color:var(--sc-line);
 }
 .sc-mental-orb svg { width:26px; height:26px; }
-.sc-mental-eyebrow { font-size:12px; font-weight:600; color:var(--sc-ok-fg); margin-bottom:4px; }
-.sc-mental-stage-warn .sc-mental-eyebrow { color:var(--sc-warn-fg); }
-.sc-mental-stage-copy h2 { margin:0; font-size:18.5px; font-weight:700; line-height:1.35; color:var(--sc-fg); letter-spacing:-.01em; }
-.sc-mental-stage-desc { margin:7px 0 0; font-size:13px; line-height:1.65; color:var(--sc-dim); }
+.sc-mental-stage-copy { flex:1 1 auto; min-width:0; }
+.sc-mental-eyebrow { display:flex; align-items:center; gap:7px; flex-wrap:wrap; font-size:12px; font-weight:600; color:var(--sc-accent); margin-bottom:5px; }
+.sc-mental-stage-warm .sc-mental-eyebrow { color:var(--sc-warm); }
+.sc-mental-stage-strain .sc-mental-eyebrow { color:var(--sc-strain); }
+.sc-mental-stage-muted .sc-mental-eyebrow { color:var(--sc-dim); }
+.sc-mental-stage-copy h2 { margin:0; font-size:20px; font-weight:700; line-height:1.35; color:var(--sc-fg); letter-spacing:-.01em; }
+.sc-mental-stage-desc { margin:8px 0 0; font-size:13px; line-height:1.68; color:var(--sc-dim); max-width:74ch; }
+.sc-mental-stage-actions { display:flex; flex-wrap:wrap; align-items:center; gap:7px; flex:0 0 auto; }
 .sc-mental-summary-lead { margin:8px 0 6px; font-size:13px; font-weight:550; line-height:1.65; color:var(--sc-fg); }
 .sc-mental-summary-points {
   margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px;
@@ -38,7 +57,15 @@
   content:''; position:absolute; left:2px; top:8px; width:5px; height:5px; border-radius:50%;
   background:var(--sc-accent); opacity:.85;
 }
-.sc-mental-stage-stats { display:flex; flex-wrap:wrap; gap:8px; }
+.sc-mental-stage-stats { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding-top:2px; }
+.sc-mental-stage-pill {
+  display:inline-flex; align-items:center; gap:7px; padding:4px 10px; border-radius:8px;
+  background:var(--sc-bg); border:1px solid var(--sc-line); font-size:12px; line-height:1.4;
+}
+.sc-mental-stage-pill-k { color:var(--sc-dim); }
+.sc-mental-stage-pill-v { color:var(--sc-fg); font-weight:600; font-variant-numeric:tabular-nums; }
+.sc-mental-stage-meta { margin-left:auto; font-size:11.5px; color:var(--sc-dim); opacity:.82; font-variant-numeric:tabular-nums; }
+@media (max-width: 720px) { .sc-mental-stage-meta { margin-left:0; flex-basis:100%; } }
 
 /* Symmetric 2-Column Mental Hero (Calm mint-teal palette by default; neutral dark/light harmony) */
 .sc-mental-hero {
@@ -152,22 +179,28 @@
 .sc-mental-seg-4 { background:light-dark(#0e7490, #06b6d4); }
 .sc-mental-seg-5 { background:light-dark(#475569, #64748b); }
 
-/* Balanced 5-Row Vertical Legend (No Orphan Slot) */
-.sc-mental-legend { display:grid; grid-template-columns:1fr; gap:7px; min-width:0; }
+/* 2-Column Legend Tiles (1.3.0 grid clarity + 5th item spans evenly if odd) */
+.sc-mental-legend { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; min-width:0; }
+@media (max-width: 520px) { .sc-mental-legend { grid-template-columns:1fr; } }
 .sc-mental-leg-item {
   display:flex; align-items:center; justify-content:space-between; gap:8px;
-  font-size:12.5px; min-width:0;
+  padding:8px 10px; border-radius:8px; border:1px solid var(--sc-line); background:var(--sc-bg);
+  font-size:12px; min-width:0;
 }
+.sc-mental-leg-item:last-child:nth-child(odd) { grid-column:1 / -1; }
 .sc-mental-leg-left { display:flex; align-items:center; gap:7px; color:var(--sc-dim); min-width:0; flex:1 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .sc-mental-leg-dot { width:8px; height:8px; border-radius:3px; flex:0 0 auto; }
-.sc-mental-leg-item b { font-size:12.5px; font-weight:650; color:var(--sc-fg); font-variant-numeric:tabular-nums; white-space:nowrap; flex-shrink:0; }
+.sc-mental-leg-item b { font-size:12px; font-weight:650; color:var(--sc-fg); font-variant-numeric:tabular-nums; white-space:nowrap; flex-shrink:0; }
 .sc-mental-top-wrap {
   border-top:1px solid var(--sc-line); padding-top:10px; margin-bottom:10px;
   display:flex; flex-direction:column; gap:8px; min-width:0;
 }
 .sc-mental-top-head { font-size:12px; font-weight:600; color:var(--sc-dim); }
-.sc-mental-top-list { display:flex; flex-direction:column; gap:7px; min-width:0; }
-.sc-mental-top-row { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.sc-mental-top-list { display:flex; flex-direction:column; gap:8px; min-width:0; }
+.sc-mental-top-row {
+  display:flex; flex-direction:column; gap:5px; min-width:0;
+  padding:8px 10px; border-radius:8px; border:1px solid var(--sc-line); background:var(--sc-bg);
+}
 .sc-mental-top-meta { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 10px; font-size:12px; min-width:0; }
 .sc-mental-top-name { display:flex; align-items:center; gap:6px; min-width:0; flex:1 1 auto; color:var(--sc-fg); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .sc-mental-top-name small { font-weight:500; font-size:11px; color:var(--sc-dim); }
@@ -199,12 +232,14 @@
 .sc-mental-drawer > summary:hover { color:var(--sc-accent); }
 .sc-mental-drawer-hint { font-size:11.5px; color:var(--sc-accent); white-space:nowrap; }
 .sc-mental-criteria-grid {
-  margin-top:12px; display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:10px 18px;
+  margin-top:10px; display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px;
 }
+@media (max-width: 640px) { .sc-mental-criteria-grid { grid-template-columns:1fr; } }
 .sc-mental-crit-box {
-  font-size:12px; line-height:1.6; color:var(--sc-dim);
+  padding:10px 12px; border-radius:8px; border:1px solid var(--sc-line); background:var(--sc-bg);
+  font-size:12px; line-height:1.58; color:var(--sc-dim);
 }
-.sc-mental-crit-box strong { display:block; color:var(--sc-fg); margin-bottom:2px; font-size:12.5px; }
+.sc-mental-crit-box strong { display:block; color:var(--sc-fg); margin-bottom:3px; font-size:12.5px; font-weight:650; }
 
 /* Rhythm Panel (Divider List, No Nested Boxes) */
 .sc-mental-rhythm { display:flex; flex-direction:column; gap:10px; }

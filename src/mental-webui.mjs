@@ -315,7 +315,7 @@ export function makeMentalCheckupPanel() {
         const name = overview.companionName || 'Coo';
         const hasMoodData = Number(rhythm.moodRecords ?? 0) > 0;
 
-        // 1. 第一层：心理健康总览简报卡（对称双栏卡片：左结论与操作 + 右三行细线状态面板，主情绪平稳时保持清爽薄荷青中性色）
+        // 1. 第一层：通栏舒展心理健康总览舞台（融合 1.3.0 通栏呼吸感 + 1.4.x 三维状态药丸，不设机械分数环）
         const qa = overview.wellbeingQa;
         const fb = overview.fishBagu;
         const summary = summarizeMentalHero({
@@ -330,23 +330,30 @@ export function makeMentalCheckupPanel() {
           nameText: name,
         });
 
-        const hero = make('section', `sc-hero sc-mental-hero sc-mental-hero-${summary.tone}`);
-        const heroMain = make('div', 'sc-mental-hero-main');
-        const eyebrow = make('div', 'sc-mental-hero-eyebrow');
-        const orb = make('span', `sc-mental-orb sc-mental-orb-${summary.tone}`);
+        const stageToneCls = summary.tone === 'warm'
+          ? ' sc-mental-stage-warm'
+          : summary.tone === 'strain'
+            ? ' sc-mental-stage-strain'
+            : summary.tone === 'muted'
+              ? ' sc-mental-stage-muted'
+              : '';
+        const hero = make('section', `sc-hero sc-mental-stage${stageToneCls}`);
+        const stageTop = make('div', 'sc-mental-stage-top');
+        const stageLeft = make('div', 'sc-mental-stage-left');
+        const orb = make('span', 'sc-mental-orb');
         orb.setAttribute('aria-hidden', 'true');
         orb.append(pulseSvg());
-        eyebrow.append(orb, make('span', 'sc-mental-hero-kicker', t(`${name} · 心理健康简报`, `${name} · Wellbeing overview`)));
+
+        const stageCopy = make('div', 'sc-mental-stage-copy');
+        const eyebrow = make('div', 'sc-mental-eyebrow');
+        eyebrow.append(document.createTextNode(`• ${t(`${name} · 心理健康简报`, `${name} · Wellbeing overview`)}`));
         if (summary.pillText) eyebrow.append(make('span', `sc-mental-pill sc-mental-pill-${summary.pillTone}`, summary.pillText));
+        stageCopy.append(eyebrow, make('h2', '', summary.stateWord), make('p', 'sc-mental-stage-desc', summary.lead));
+        if (scan?.summary) stageCopy.append(make('p', 'sc-mental-hero-scan-note', scan.summary));
+        stageLeft.append(orb, stageCopy);
 
-        heroMain.append(eyebrow);
-        heroMain.append(make('h2', 'sc-mental-hero-title', summary.stateWord));
-        heroMain.append(make('p', 'sc-mental-hero-desc', summary.lead));
-        if (scan?.summary) heroMain.append(make('p', 'sc-mental-hero-scan-note', scan.summary));
-
-        const footerBar = make('div', 'sc-mental-hero-footer');
-        const heroActions = make('div', 'sc-mental-hero-actions');
-        const refreshBtn = make('button', 'sc-deep-button', busy ? t('扫描中…', 'Scanning…') : t('刷新', 'Refresh'));
+        const heroActions = make('div', 'sc-mental-stage-actions');
+        const refreshBtn = make('button', 'sc-deep-button', busy ? t('扫描中…', 'Scanning…') : t('刷新初筛', 'Refresh'));
         refreshBtn.type = 'button'; refreshBtn.disabled = busy;
         refreshBtn.addEventListener('click', () => void load(), { signal: ctx.signal });
         const deepJumpBtn = make('button', 'sc-deep-button', t('深读排查', 'Deep scan'));
@@ -358,27 +365,29 @@ export function makeMentalCheckupPanel() {
         personaBtn.type = 'button';
         personaBtn.addEventListener('click', () => { ctx.navigate?.('persona'); }, { signal: ctx.signal });
         heroActions.append(refreshBtn, deepJumpBtn, personaBtn);
-        const heroMeta = make('div', 'sc-mental-hero-meta');
+        stageTop.append(stageLeft, heroActions);
+
+        const stageStats = make('div', 'sc-mental-stage-stats');
+        for (const facet of summary.facets) {
+          const pill = make('span', 'sc-mental-stage-pill');
+          const fDot = make('span', `sc-qa-dot sc-qa-dot-${facet.state}`);
+          fDot.setAttribute('aria-hidden', 'true');
+          pill.append(
+            fDot,
+            make('span', 'sc-mental-stage-pill-k', `${facet.label} ·`),
+            make('span', 'sc-mental-stage-pill-v', facet.value),
+          );
+          stageStats.append(pill);
+        }
+        const heroMeta = make('span', 'sc-mental-stage-meta');
         heroMeta.textContent = [
           t(`近记 ${fmt(rhythm.notesActive ?? 0)} 篇`, `${fmt(rhythm.notesActive ?? 0)} notes`),
           t(`情绪 ${fmt(rhythm.moodRecords ?? 0)} 条`, `${fmt(rhythm.moodRecords ?? 0)} mood`),
           scan ? t('含深读摘要', 'Deep scan included') : t('0 Token 本地只读', '0 tokens'),
         ].join(' · ');
-        footerBar.append(heroActions, heroMeta);
-        heroMain.append(footerBar);
+        stageStats.append(heroMeta);
 
-        const heroPanel = make('div', 'sc-mental-hero-panel');
-        for (const facet of summary.facets) {
-          const row = make('div', 'sc-mental-facet-row');
-          const left = make('span', 'sc-mental-facet-left');
-          const fDot = make('span', `sc-qa-dot sc-qa-dot-${facet.state}`);
-          fDot.setAttribute('aria-hidden', 'true');
-          left.append(fDot, make('span', 'sc-mental-facet-k', facet.label));
-          row.append(left, make('strong', 'sc-mental-facet-v', facet.value));
-          heroPanel.append(row);
-        }
-
-        hero.append(heroMain, heroPanel);
+        hero.append(stageTop, stageStats);
         root.append(hero);
 
         if (notice) root.append(make('div', `sc-deep-callout${noticeTone === 'warn' ? ' sc-deep-callout-warn' : ''}`, notice));
@@ -585,10 +594,15 @@ export function makeMentalCheckupPanel() {
         const weightAdvice = hasRt ? rt.advice : weight.advice;
         if (weightAdvice) weightCard.append(make('div', 'sc-mental-advice-note', weightAdvice));
 
-        // 诊断准则与数据源说明（通栏统一折叠）
+        // 诊断准则与数据源说明（4 项核心排查依据 · 默认展开 2x2 精致宫格，可收起）
         const critDrawer = make('details', 'sc-mental-drawer');
+        critDrawer.open = true;
         const critSum = make('summary');
-        critSum.append(make('span', '', t('诊断准则与数据源说明', 'Diagnostic criteria & sources')), make('span', 'sc-mental-drawer-hint', t('展开 ▾', 'Expand ▾')));
+        const critHint = make('span', 'sc-mental-drawer-hint', t('收起 ▴', 'Collapse ▴'));
+        critDrawer.addEventListener('toggle', () => {
+          critHint.textContent = critDrawer.open ? t('收起 ▴', 'Collapse ▴') : t('展开 ▾', 'Expand ▾');
+        }, { signal: ctx.signal });
+        critSum.append(make('span', '', t('诊断准则与数据源说明（4 项核心排查依据）', 'Diagnostic criteria & sources (4 key rules)')), critHint);
         critDrawer.append(critSum);
         const critGrid = make('div', 'sc-mental-criteria-grid');
         for (const [ct, cd] of [
