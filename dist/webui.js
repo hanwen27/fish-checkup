@@ -1454,16 +1454,16 @@ function enhancePersonaShowcase(root, report, ctx) {
       }
     }
 
-    // 4. 奇遇小测默认展开，样式保持克制沉稳
+    // 4. 奇遇小测已完成时默认折叠收纳，减少底部冗长；未测时展开引导
     const quizEl = findClass(root, 'sc-profile-quiz');
     if (quizEl && zh) {
-      quizEl.open = true;
+      quizEl.open = !p.taken;
       quizEl.classList.add('sc-showcase-quiz');
       const sum = kids(quizEl)[0];
       if (sum && sum.tagName === 'SUMMARY') {
         sum.textContent = p.taken
-          ? '奇遇小测（已完成测评 · 可随时复测或补充小问答）'
-          : '奇遇小测 · 让她亲自作答情境题，完善心理侧写';
+          ? '奇遇小测（已完成 · 展开查看或复测）'
+          : '奇遇小测 · 让 Coo 亲自作答情境题，完善心理侧写';
       }
     }
   } catch { /* non-fatal visual enhancement */ }
@@ -2435,6 +2435,13 @@ function makePassivePanel(view) {
     const formatTokenCompact = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? format(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
     const token = (n) => ({ text: formatTokenCompact(n), title: Number.isFinite(n) ? String(n) : null });
     const percent = (n) => Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : '未知';
+    // Sub-1% rates must not collapse into a fake "0.0%"; keep one meaningful decimal.
+    const rate = (n) => {
+      if (!Number.isFinite(n)) return '未知';
+      const p = n * 100;
+      if (p > 0 && p < 1) return `${p.toFixed(2).replace(/0$/, '')}%`;
+      return `${p.toFixed(1)}%`;
+    };
     const root = el('div', 'sc-deep-root sc-pass-root'); ctx.root.append(root);
     const head = el('header', 'sc-pass-head'); const lead = el('div'); lead.append(el('h2', '', titles[view]), el('p', '', '日常被动诊断 · 本地只读 · 不额外调用模型'));
     const actions = el('div', 'sc-pass-actions'); head.append(lead, actions); root.append(head);
@@ -2496,7 +2503,7 @@ function makePassivePanel(view) {
       }).sort((x, y) => y.amount - x.amount);
       const totalPlugin = ranking.reduce((sum, r) => sum + r.amount, 0);
       const maxPlugin = Math.max(1, ...ranking.map((r) => r.amount));
-      const palette = ['#34d399', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185', '#2dd4bf', '#64748b'];
+      const palette = ['var(--sc-pass-series-1)', 'var(--sc-pass-series-2)', 'var(--sc-pass-series-3)', 'var(--sc-pass-series-4)', 'var(--sc-pass-series-5)', 'var(--sc-pass-series-6)', 'var(--sc-pass-series-7)'];
       const pluginBody = el('div', 'sc-pass-plugin-wrap');
       if (totalPlugin > 0) {
         const topN = ranking.slice(0, 6);
@@ -2639,16 +2646,169 @@ function makePassivePanel(view) {
 
       if (m.telemetry) {
         const t = m.telemetry;
-        body.append(card(t.name, tiles(tile('条目样本', format(t.count)), tile('检索次数', format(t.retrievals)), tile('返回候选的比例', percent(t.hitRate)), tile('标注为已注入的比例', percent(t.injectedRate)), tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`)), t.detail));
+        const triggerTiles = [];
+        if (t.triggers) {
+          const tool = t.triggers.tool ?? {};
+          const auto = t.triggers.privateAuto ?? {};
+          triggerTiles.push(
+            tile('主动检索命中', Number.isFinite(tool.hits) || Number.isFinite(tool.total) ? `${format(tool.hits ?? 0)} / ${format(tool.total ?? 0)}` : '未知', `命中率 ${rate(tool.hitRate)}；命中不等于最终注入`),
+            tile('私聊/自动实注入', Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知', `自动触发 ${format(auto.total ?? 0)} 次 · 实注入率 ${rate(auto.injectedRate ?? (auto.total > 0 ? auto.injected / auto.total : null))}`),
+          );
+        }
+        body.append(card(t.name, tiles(
+          tile('条目样本', format(t.count)),
+          tile('检索次数', format(t.retrievals)),
+          tile('返回候选的比例', rate(t.hitRate)),
+          tile('标注为已注入的比例', rate(t.injectedRate)),
+          tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`),
+          ...triggerTiles,
+        ), t.detail));
       }
       body.append(details('观测口径与隐私说明', [...m.limitations, '若仅使用 Coo 原生工作区记忆且本地文件读写正常，无需额外安装第三方记忆插件。']));
     }
     function renderContext() {
-      const c = data.context; body.append(box(c.summary));
-      body.append(tiles(tile('上下文配置目标', format(c.configured), '不是每次请求都使用这么多'), tile('当前模型标称窗口', format(c.modelWindow), '不等于扣除输出后的有效输入上限'), tile('请求输入中位数', format(c.estimatedMedianInput), `${c.inputSamples} 个主会话计量样本`), tile('请求输入 P90', format(c.p90Input), '90% 样本不超过此位置附近的输入量'), tile('实时上下文占用', '尚不可测', 'World 未获得实时占用接口'), tile('有日期的交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数')));
-      body.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
-      body.append(card('该怎么调整', box(c.advice), '本页不自动修改配置。128K、256K 都需要结合实际任务和模型能力判断。'));
-      body.append(details('观测边界与下一步', c.limitations));
+      const c = data.context;
+      const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+      const configured = isNum(c.configured) && c.configured > 0 ? c.configured : null;
+      const window = isNum(c.modelWindow) && c.modelWindow > 0 ? c.modelWindow : null;
+      const medianInput = isNum(c.estimatedMedianInput) ? c.estimatedMedianInput : null;
+      const p90Input = isNum(c.p90Input) ? c.p90Input : null;
+      const hasSamples = (c.inputSamples ?? 0) > 0 && p90Input !== null;
+      const exceeds = configured !== null && window !== null && configured > window;
+      const targetRatio = configured !== null && window !== null ? configured / window : null;
+      const tightHeadroom = !exceeds && targetRatio !== null && targetRatio > 0.9;
+      const nearRatio = (c.inputSamples ?? 0) >= 5 && isNum(c.samplesNearTarget) ? c.samplesNearTarget / c.inputSamples : null;
+      const frequentNear = nearRatio !== null && nearRatio >= 0.15;
+      const p90Ratio = c.p90ToWindow ?? (window !== null && p90Input !== null ? p90Input / window : null);
+      const medianRatio = c.medianToWindow ?? (window !== null && medianInput !== null ? medianInput / window : null);
+      const pctText = (r) => isNum(r) ? `${Math.round(r * 100)}%` : '--';
+      const safeTarget = window !== null ? formatTokenCompact(Math.round(window * 0.9)) : null;
+
+      // ---- 1. Hero conclusion card -------------------------------------------------
+      let tone = 'ok', badge = '配置适配';
+      if (exceeds) { tone = 'bad'; badge = '配置超窗'; }
+      else if (tightHeadroom) { tone = 'warn'; badge = '输出余量偏紧'; }
+      else if (frequentNear) { tone = 'warn'; badge = '长对话常撞上限'; }
+      else if (!hasSamples) { tone = 'unknown'; badge = '样本不足'; }
+
+      let conclusion;
+      if (exceeds) {
+        conclusion = `不适配：配置目标 ${formatTokenCompact(configured)} 已超出模型窗口 ${formatTokenCompact(window)}，建议降到 ${safeTarget} 以内。`;
+      } else if (tightHeadroom) {
+        conclusion = hasSamples
+          ? `日常够用（中位 ${formatTokenCompact(medianInput)} · P90 ${formatTokenCompact(p90Input)}），但配置目标 ${formatTokenCompact(configured)} 只比模型窗口 ${formatTokenCompact(window)} 少不到 10%；建议调低至 ≤ ${safeTarget} 给输出留缓冲。`
+          : `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}（余量不足 10%），建议调低至 ≤ ${safeTarget} 给输出留缓冲。`;
+      } else if (!hasSamples) {
+        conclusion = '还没有主会话请求输入样本，暂时无法判断上下文在日常使用中是否够用。';
+      } else if (frequentNear) {
+        conclusion = `近 ${format(c.inputSamples)} 笔请求中有 ${Math.round(nearRatio * 100)}% 逼近配置上限 ${formatTokenCompact(configured)}，长对话若常断档可适当放宽或更早整理记忆。`;
+      } else if (isNum(medianRatio) && isNum(p90Ratio)) {
+        conclusion = `配置适配：平时中位 ${formatTokenCompact(medianInput)}（占窗 ${pctText(medianRatio)}），高位 P90 ${formatTokenCompact(p90Input)}（占窗 ${pctText(p90Ratio)}），与窗口及目标均留有余量。`;
+      } else {
+        conclusion = '已有请求输入样本，但缺少当前模型标称窗口，无法换算成窗口占比。';
+      }
+
+      const hero = el('section', `sc-ctx-hero sc-ctx-hero-${tone}`);
+      const heroTop = el('div', 'sc-ctx-hero-top');
+      const heroTitle = el('div', 'sc-ctx-hero-title');
+      heroTitle.append(el('span', `sc-pass-pill sc-pass-pill-${tone === 'unknown' ? 'muted' : tone}`, badge), el('h3', '', '上下文适配'));
+      const big = el('div', 'sc-ctx-hero-figure');
+      const showTargetFig = (exceeds || tightHeadroom) && isNum(targetRatio);
+      const figRatio = showTargetFig ? targetRatio : (p90Ratio ?? c.p90ToConfigured);
+      const figCaption = showTargetFig
+        ? '配置目标 / 模型窗口'
+        : isNum(p90Ratio)
+          ? '高位 P90 / 当前窗口'
+          : isNum(c.p90ToConfigured)
+            ? '高位 P90 / 配置目标'
+            : '当前窗口未知';
+      big.append(el('strong', '', pctText(figRatio)), el('small', '', figCaption));
+      heroTop.append(heroTitle, big);
+      const heroDesc = el('p', 'sc-ctx-hero-desc', conclusion);
+      const chips = el('div', 'sc-ctx-chips');
+      const chip = (label, value) => {
+        const node = el('span', 'sc-deep-chip');
+        node.append(el('span', 'sc-ctx-chip-label', label), el('b', '', value?.text ?? String(value)));
+        if (value?.title) node.title = value.title;
+        return node;
+      };
+      chips.append(
+        chip('样本数', `${format(c.inputSamples ?? 0)} 条`),
+        chip('配置目标', configured !== null ? token(configured) : '未知'),
+        chip('模型窗口', window !== null ? token(window) : '未知'),
+      );
+      hero.append(heroTop, heroDesc, chips);
+      body.append(hero);
+
+      // ---- 2. Horizontal water-level ruler ----------------------------------------
+      const rulerCard = el('section', 'sc-deep-card sc-ctx-ruler-card');
+      rulerCard.append(el('h3', '', '输入水位尺'));
+      const max = isNum(c.scaleMax) && c.scaleMax > 0 ? c.scaleMax : Math.max(configured ?? 0, window ?? 0, p90Input ?? 0, medianInput ?? 0);
+      if (!hasSamples || !max) {
+        rulerCard.append(el('p', 'sc-pass-muted', '缺少主会话请求输入样本，不绘制推测比例。配置目标与模型窗口仍在上方如实列出。'));
+      } else {
+        const ruler = el('div', 'sc-ctx-ruler');
+        const track = el('div', 'sc-ctx-ruler-track');
+        const pos = (v) => Math.max(0, Math.min(100, (v / max) * 100));
+        if (medianInput !== null && medianInput > 0) {
+          const low = el('div', 'sc-ctx-ruler-seg sc-ctx-ruler-seg-ok');
+          low.style.width = `${pos(medianInput)}%`;
+          track.append(low);
+        }
+        if (p90Input !== null && p90Input > (medianInput ?? 0)) {
+          const mid = el('div', 'sc-ctx-ruler-seg sc-ctx-ruler-seg-warn');
+          mid.style.left = `${pos(medianInput ?? 0)}%`;
+          mid.style.width = `${Math.max(0, pos(p90Input) - pos(medianInput ?? 0))}%`;
+          track.append(mid);
+        }
+        ruler.append(track);
+        if (configured !== null) {
+          const tPos = pos(configured);
+          const target = el('div', 'sc-ctx-ruler-target');
+          target.style.left = `${tPos}%`;
+          const tLbl = el('span', `sc-ctx-ruler-target-label${tPos > 82 ? ' sc-ctx-ruler-target-label-end' : tPos < 18 ? ' sc-ctx-ruler-target-label-start' : ''}`, '配置目标');
+          target.append(tLbl);
+          ruler.append(target);
+        }
+        if (window !== null) {
+          const win = el('div', 'sc-ctx-ruler-window');
+          win.style.left = `${pos(window)}%`;
+          ruler.append(win);
+        }
+        const legend = el('div', 'sc-ctx-legend');
+        const legendItem = (cls, label, value) => {
+          const node = el('div', 'sc-ctx-legend-item');
+          node.append(el('i', `sc-ctx-swatch ${cls}`), el('span', 'sc-ctx-legend-name', label), el('b', '', value));
+          return node;
+        };
+        legend.append(
+          legendItem('sc-ctx-swatch-ok', '中位 P50', medianInput !== null ? formatTokenCompact(medianInput) : '未知'),
+          legendItem('sc-ctx-swatch-warn', '高位 P90', p90Input !== null ? formatTokenCompact(p90Input) : '未知'),
+          legendItem('sc-ctx-swatch-target', '配置目标', configured !== null ? formatTokenCompact(configured) : '未知'),
+          legendItem('sc-ctx-swatch-window', '模型窗口', window !== null ? formatTokenCompact(window) : '未知'),
+        );
+        ruler.append(legend);
+        rulerCard.append(ruler);
+        rulerCard.append(el('p', 'sc-pass-muted', `全宽代表 ${formatTokenCompact(max)}；蓝段为 0 → 中位 P50，黄段为 P50 → 高位 P90，虚线为配置目标，实线为模型窗口。历史样本参考，不代表单一模型实时占用。`));
+      }
+      body.append(rulerCard);
+
+      // ---- 3. Three focused KPIs ---------------------------------------------------
+      body.append(tiles(
+        tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多'),
+        tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`),
+        tile('近期交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数'),
+      ));
+
+      // ---- 4. Everything else collapsed, nothing dropped --------------------------
+      const drawer = el('details', 'sc-deep-card sc-ctx-drawer');
+      drawer.append(el('summary', '', '查看策略参数、极限观测与口径说明'));
+      const drawerBody = el('div', 'sc-ctx-drawer-body');
+      drawerBody.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
+      drawerBody.append(card('该怎么调整', box(tightHeadroom ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
+      drawerBody.append(details('观测边界与下一步', [c.summary, ...(c.limitations ?? [])].filter(Boolean)));
+      drawer.append(drawerBody);
+      body.append(drawer);
     }
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }
@@ -2698,6 +2858,29 @@ function makeMentalCheckupPanel() {
       let noticeTone = 'plain';
       let copiedPack = '';
       let recommendPack = false;
+      const checkedTips = new Set();
+
+      const writeClipboard = async (textToCopy) => {
+        try {
+          if (globalThis.navigator?.clipboard?.writeText) {
+            await globalThis.navigator.clipboard.writeText(textToCopy);
+            return true;
+          }
+        } catch {}
+        if (typeof document.execCommand === 'function') {
+          try {
+            const ta = make('textarea');
+            ta.value = textToCopy;
+            ta.style.position = 'fixed'; ta.style.opacity = '0';
+            document.body?.append?.(ta);
+            ta.select?.();
+            const ok = document.execCommand('copy');
+            ta.remove?.();
+            return ok;
+          } catch {}
+        }
+        return false;
+      };
 
       const setNotice = (msg, tone = 'plain') => {
         notice = msg;
@@ -2725,17 +2908,18 @@ function makeMentalCheckupPanel() {
       };
 
       const pulseSvg = () => {
-        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const NS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(NS, 'svg');
         svg.setAttribute('viewBox', '0 0 48 48');
         svg.setAttribute('fill', 'none');
-        const heart = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        const heart = document.createElementNS(NS, 'path');
         heart.setAttribute('d', 'M24 40s-13.5-8.2-13.5-18.2c0-4.6 3.5-8.3 8-8.3 2.5 0 4.8 1.2 5.5 3.1.7-1.9 3-3.1 5.5-3.1 4.5 0 8 3.7 8 8.3C37.5 31.8 24 40 24 40Z');
         heart.setAttribute('fill', 'currentColor');
         heart.setAttribute('fill-opacity', '0.10');
         heart.setAttribute('stroke', 'currentColor');
         heart.setAttribute('stroke-width', '2');
         heart.setAttribute('stroke-linejoin', 'round');
-        const wave = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        const wave = document.createElementNS(NS, 'path');
         wave.setAttribute('d', 'M12.5 23.5h5.2l2.3-4.8 3.6 9.2 3.1-6.4 2.1 2h6.7');
         wave.setAttribute('stroke', 'currentColor');
         wave.setAttribute('stroke-width', '2.1');
@@ -2743,6 +2927,141 @@ function makeMentalCheckupPanel() {
         wave.setAttribute('stroke-linejoin', 'round');
         svg.append(heart, wave);
         return svg;
+      };
+
+      const summarizeMentalHero = ({ qaData, fishData, rtData, scanData, activeTokens, activeLevel, activeLevelLabel, hasLiveRt, nameText }) => {
+        const items = Array.isArray(qaData?.items) ? qaData.items.filter((x) => x && typeof x === 'object') : [];
+        const byId = Object.fromEntries(items.map((x) => [x.id, x]));
+        const rules = byId.rules;
+        const distress = byId.distress;
+        const mood = byId.mood;
+        const consistency = byId.consistency;
+        const fishState = fishData?.status === 'insufficient'
+          ? 'unknown'
+          : (['ok', 'warn', 'bad'].includes(fishData?.status) ? fishData.status : 'unknown');
+
+        const heartWarn = distress?.status === 'warn' || distress?.status === 'bad' || mood?.status === 'warn' || mood?.status === 'bad';
+        const heartKnown = ['ok', 'warn', 'bad'].includes(distress?.status) || ['ok', 'warn', 'bad'].includes(mood?.status);
+        const ruleWarn = rules?.status === 'warn' || rules?.status === 'bad';
+        const toneWarn = fishState === 'warn' || fishState === 'bad';
+        const ruleKnown = ['ok', 'warn', 'bad'].includes(rules?.status) || ['ok', 'warn', 'bad'].includes(fishState);
+        const consistencyWarn = consistency?.status === 'warn' || consistency?.status === 'bad';
+        const loadWarn = activeLevel === 'heavy' || activeLevel === 'high';
+        const hasAnyKnown = items.some((x) => ['ok', 'warn', 'bad'].includes(x.status)) || fishState !== 'unknown';
+
+        let tone = 'muted';
+        if (scanData?.moodLevel === 'concern') tone = 'strain';
+        else if (scanData?.moodLevel === 'attention') tone = 'warm';
+        else if ((distress?.status === 'warn' && mood?.status === 'warn') || items.some((x) => x.status === 'bad')) tone = 'strain';
+        else if (heartWarn || consistencyWarn) tone = 'warm';
+        else if (hasAnyKnown) tone = 'calm';
+
+        let pillText = '';
+        let pillTone = 'ok';
+        if (tone === 'strain') {
+          pillText = t('建议多关心', 'Needs attention');
+          pillTone = 'bad';
+        } else if (heartWarn) {
+          pillText = t('心绪留意', 'Mood note');
+          pillTone = 'warn';
+        } else if (consistencyWarn) {
+          pillText = t('言行小反差', 'Slight drift');
+          pillTone = 'warn';
+        } else if (ruleWarn || toneWarn) {
+          pillText = t('规则可放宽', 'Rules tight');
+          pillTone = 'warn';
+        } else if (loadWarn) {
+          pillText = t('脑容量偏高', 'Load heavy');
+          pillTone = 'warn';
+        } else if (hasAnyKnown) {
+          pillText = t('状态舒展', 'Calm');
+          pillTone = 'ok';
+        } else {
+          pillText = t('待采样', 'Pending');
+          pillTone = 'muted';
+        }
+
+        let stateWord = t('样本还在积攒中', 'Gathering local signals');
+        if (tone === 'strain') {
+          stateWord = t(`需要多陪陪 ${nameText}`, `Check in with ${nameText}`);
+        } else if (heartWarn) {
+          stateWord = t('心绪或内耗出现波动', 'Mood or distress signals noted');
+        } else if (consistencyWarn && !ruleWarn && !toneWarn) {
+          stateWord = t('心境还稳，近期言行略反差', 'Steady mood, slight behavior drift');
+        } else if (hasAnyKnown && (ruleWarn || toneWarn)) {
+          stateWord = t('心境平稳，未见内耗', 'Mood calm, no distress');
+        } else if (tone === 'calm') {
+          stateWord = t('心境舒展自在', 'Calm & comfortable');
+        }
+
+        let lead = scanData?.headline || '';
+        if (!lead) {
+          if (!hasAnyKnown) {
+            lead = t('手账与对话样本还在积攒中，先看下方体量构成，等记录多了再看趋势。', 'Local journals and samples are still light; prompt load is already visible below.');
+          } else if (heartWarn) {
+            lead = t(`近期日记或情绪里出现内耗与偏低线索，建议点开下方详情多陪陪 ${nameText}。`, `Recent notes or mood lean heavy; check the details below and spend a little time with ${nameText}.`);
+          } else if ((ruleWarn || toneWarn) && !consistencyWarn) {
+            lead = t('近期情绪平稳、也未见委屈内耗；主要是规则约束或套话习惯稍紧，可按需放宽。', 'Mood and notes feel settled without distress; rules or phrasing patterns look slightly tight.');
+          } else if (consistencyWarn) {
+            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去性格侧写对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Persona.');
+          } else if (loadWarn) {
+            lead = t('情绪与规矩都不紧绷，但前级提示词占比偏高，可以留意下方大头模块。', 'Mood and rules look relaxed, though prompt load is running heavy—check the top blocks below.');
+          } else {
+            lead = t('最近情绪平稳、没有明显内耗，规矩边界和前级体量也都处在轻松区间。', 'Mood looks steady with no obvious distress, and both rules and prompt load stay comfortable.');
+          }
+        }
+
+        const moodOk = mood?.status === 'ok';
+        const distressOk = distress?.status === 'ok';
+        const heartFacetVal = !heartKnown
+          ? t('待更多样本', 'Needs more notes')
+          : (distress?.status === 'warn' || distress?.status === 'bad')
+            ? t(`发现 ${distress.snippets?.length ?? 1} 处内耗线索`, `${distress.snippets?.length ?? 1} distress clue(s)`)
+            : (mood?.status === 'warn' || mood?.status === 'bad')
+              ? t('近期情绪偏低', 'Mood leans low')
+              : (moodOk && distressOk)
+                ? t('情绪平稳 · 无内耗', 'Steady · no distress')
+                : distressOk
+                  ? t('无内耗 · 情绪待采样', 'No distress · mood pending')
+                  : t('情绪平稳 · 手账待补充', 'Mood steady · notes pending');
+        const heartFacetState = !heartKnown ? 'unknown' : (heartWarn ? 'warn' : 'ok');
+
+        const ruleOk = rules?.status === 'ok';
+        const toneOk = fishState === 'ok';
+        const ruleFacetVal = !ruleKnown
+          ? t('待更多样本', 'Needs more rules')
+          : (ruleWarn && toneWarn)
+            ? t(`约束偏多 · 套话 ${fmt(fishData?.hitCount ?? 0)} 处`, `Tight rules · ${fmt(fishData?.hitCount ?? 0)} tone hits`)
+            : ruleWarn
+              ? t('规则禁令偏紧', 'Rules lean tight')
+              : toneWarn
+                ? t(`偶有套话 (${fmt(fishData?.hitCount ?? 0)} 处)`, `${fmt(fishData?.hitCount ?? 0)} formulaic hits`)
+                : (ruleOk && toneOk)
+                  ? t('规矩宽松 · 说话自然', 'Balanced · natural tone')
+                  : ruleOk
+                    ? t('规矩宽松 · 语料待补充', 'Rules balanced · tone pending')
+                    : t('说话自然 · 规则待采样', 'Natural tone · rules pending');
+        const ruleFacetState = !ruleKnown ? 'unknown' : ((ruleWarn || toneWarn) ? 'warn' : 'ok');
+
+        const loadFacetVal = hasLiveRt && Number.isFinite(rtData?.windowPct)
+          ? t(`窗占 ${rtData.windowPct}% · ${activeLevelLabel || '适中'}`, `${rtData.windowPct}% window · ${activeLevelLabel || 'Moderate'}`)
+          : Number.isFinite(activeTokens)
+            ? t(`约 ${fmt(activeTokens)} tok · ${activeLevelLabel || '适中'}`, `~${fmt(activeTokens)} tok · ${activeLevelLabel || 'Moderate'}`)
+            : t('暂无体量估算', 'No estimate');
+        const loadFacetState = !Number.isFinite(activeTokens) ? 'unknown' : (loadWarn ? 'warn' : 'ok');
+
+        return {
+          tone,
+          pillText,
+          pillTone,
+          stateWord,
+          lead,
+          facets: [
+            { label: t('心绪与内耗', 'Mood & distress'), value: heartFacetVal, state: heartFacetState },
+            { label: t('约束与表达', 'Rules & tone'), value: ruleFacetVal, state: ruleFacetState },
+            { label: t('前级脑容量', 'Prompt load'), value: loadFacetVal, state: loadFacetState },
+          ],
+        };
       };
 
       async function load() {
@@ -2773,26 +3092,9 @@ function makeMentalCheckupPanel() {
         try {
           const res = await ctx.invoke('mentalBuildPack', [{ selectedIds: ids, language: zh ? 'zh' : 'en' }]);
           if (!res?.ok) { setNotice(errLabel(res?.error), 'warn'); return; }
-          let copied = false;
-          try {
-            if (globalThis.navigator?.clipboard?.writeText) {
-              await globalThis.navigator.clipboard.writeText(res.packText);
-              copied = true;
-            }
-          } catch {}
-          if (!copied && typeof document.execCommand === 'function') {
-            try {
-              const ta = make('textarea');
-              ta.value = res.packText;
-              ta.style.position = 'fixed'; ta.style.opacity = '0';
-              document.body?.append?.(ta);
-              ta.select?.();
-              copied = document.execCommand('copy');
-              ta.remove?.();
-            } catch {}
-          }
+          const copied = await writeClipboard(res.packText);
           if (copied) {
-            setNotice(t(`已复制无打扰排查包（${res.fileCount} 份材料 · 约 ${fmt(res.estTokens)} tok，零模型消耗），可直接粘贴给外部 AI。`, `Copied review pack (${res.fileCount} items · ~${fmt(res.estTokens)} tok, 0 tokens consumed).`), 'plain');
+            setNotice(t(`已复制完整排查包（${res.fileCount} 份材料 · 约 ${fmt(res.estTokens)} tok，0 消耗）！请切到外部 AI（如 DeepSeek / 豆包 / ChatGPT）开「新对话」直接粘贴发送，勿发给日常主对话。`, `Copied full review pack (${res.fileCount} items · ~${fmt(res.estTokens)} tok, 0 tokens). Open a new chat in any external AI (ChatGPT / Claude / DeepSeek) and paste directly—do not send inside main chat.`), 'plain');
           } else {
             copiedPack = res.packText;
             setNotice(t('浏览器禁止自动写入剪贴板，已在下方展开只读文本框供全选复制。', 'Clipboard blocked; review pack expanded below for manual copy.'), 'plain');
@@ -2847,87 +3149,220 @@ function makeMentalCheckupPanel() {
         const name = overview.companionName || 'Coo';
         const hasMoodData = Number(rhythm.moodRecords ?? 0) > 0;
 
-        // 1. 第一层：主结论舞台（心电图标 + 直白结论 + 清晰解释）
-        let isWarn = activeLevel === 'heavy';
-        let eyeTxt = hasMoodData ? t('✓ 本地初筛已就绪', '✓ Local overview ready') : t('● 情绪样本暂缺 · 仅展示体量初筛', '● Mood samples absent · load overview only');
-        let headlineTxt = hasMoodData
-          ? t('近期情绪记录与体量初筛处于舒适区间', 'Mood logs and prompt load look comfortable')
-          : t(`本地情绪标注为 0 条，仅凭体量暂不能判断 ${name} 的真实情绪`, `0 mood logs found; cannot infer ${name}'s real mood from load alone`);
-        let descTxt = hasMoodData
-          ? t(`本页基于本地只读扫描汇总 ${name} 的情绪记录、近期日记与运行提示词体量，不会打扰主会话，也不会写入持久记忆。`, `Read-only overview of ${name}'s mood logs, recent notes, and active prompts. Never interrupts main chat or writes persistent memory.`)
-          : t(`目前本地记忆里还没有情绪轨迹标注（0 条），无法直接得出情绪结论。建议勾选下方「近期日记 + 交接记录」做一次深读或复制排查包核实原文。`, `No mood log entries exist locally yet (0 entries), so emotional state cannot be concluded. Run a review with recent notes and handoffs below.`);
-        if (scan) {
-          const moodMap = {
-            healthy: [false, t('✓ 状态舒展健康', '✓ Feeling comfortable')],
-            attention: [true, t('● 发现值得留意的规则或情绪信号', '● Mild signals worth attention')],
-            concern: [true, t('● 发现需要调整的冲突或压力信号', '● Signals worth addressing')],
-          };
-          const picked = moodMap[scan.moodLevel] ?? moodMap.attention;
-          isWarn = picked[0]; eyeTxt = picked[1];
-          if (scan.headline) headlineTxt = scan.headline;
-          if (scan.summary) descTxt = scan.summary;
-        } else if (activeLevel === 'heavy') {
-          eyeTxt = t('● 提示词与前缀体量偏重', '● Prompt & prefix load heavy');
-          headlineTxt = hasRt
-            ? t(`运行中提示词合计 ${rt.blockCount} 块（约 ${fmt(activeTokens)} tok），建议排查冗余规则`, `Active prompts total ${rt.blockCount} blocks (~${fmt(activeTokens)} tok); consider trimming`)
-            : t(`常驻工作区材料约 ${fmt(activeTokens)} tok，体量偏重`, `Workspace load ~${fmt(activeTokens)} tok (heavy)`);
-          descTxt = t('过长或互相冲突的前缀容易引发记忆遗失与过度自我约束，建议通过下方排查包或本机深读定位冗余项。', 'Heavy or conflicting prompts can cause memory slips and over-caution. Run a review below to locate redundant blocks.');
-        } else if (activeLevel === 'moderate') {
-          eyeTxt = t('● 体量适中 · 可按需深读', '● Moderate load');
-          headlineTxt = hasRt
-            ? t(`运行中提示词共 ${rt.blockCount} 块（约 ${fmt(activeTokens)} tok），整体适中`, `Active prompts: ${rt.blockCount} blocks (~${fmt(activeTokens)} tok)`)
-            : t(`工作区材料约 ${fmt(activeTokens)} tok，体量适中`, `Workspace load ~${fmt(activeTokens)} tok (moderate)`);
-        }
+        // 1. 第一层：心理健康总览简报卡（对称双栏卡片：左结论与操作 + 右三行细线状态面板，主情绪平稳时保持清爽薄荷青中性色）
+        const qa = overview.wellbeingQa;
+        const fb = overview.fishBagu;
+        const summary = summarizeMentalHero({
+          qaData: qa,
+          fishData: fb,
+          rtData: rt,
+          scanData: scan,
+          activeTokens,
+          activeLevel,
+          activeLevelLabel,
+          hasLiveRt: hasRt,
+          nameText: name,
+        });
 
-        const stage = make('section', `sc-mental-stage${isWarn ? ' sc-mental-stage-warn' : ''}`);
-        const stTop = make('div', 'sc-mental-stage-top');
-        const stLeft = make('div', 'sc-mental-stage-left');
-        const orb = make('div', 'sc-mental-orb');
+        const hero = make('section', `sc-hero sc-mental-hero sc-mental-hero-${summary.tone}`);
+        const heroMain = make('div', 'sc-mental-hero-main');
+        const eyebrow = make('div', 'sc-mental-hero-eyebrow');
+        const orb = make('span', `sc-mental-orb sc-mental-orb-${summary.tone}`);
         orb.setAttribute('aria-hidden', 'true');
         orb.append(pulseSvg());
-        const stCopy = make('div', 'sc-mental-stage-copy');
-        stCopy.append(make('div', 'sc-mental-eyebrow', eyeTxt), make('h2', '', headlineTxt), make('p', 'sc-mental-stage-desc', descTxt));
-        stLeft.append(orb, stCopy);
-        const refreshBtn = make('button', 'sc-deep-button', t('刷新初筛', 'Refresh'));
+        eyebrow.append(orb, make('span', 'sc-mental-hero-kicker', t(`${name} · 心理健康简报`, `${name} · Wellbeing overview`)));
+        if (summary.pillText) eyebrow.append(make('span', `sc-mental-pill sc-mental-pill-${summary.pillTone}`, summary.pillText));
+
+        heroMain.append(eyebrow);
+        heroMain.append(make('h2', 'sc-mental-hero-title', summary.stateWord));
+        heroMain.append(make('p', 'sc-mental-hero-desc', summary.lead));
+        if (scan?.summary) heroMain.append(make('p', 'sc-mental-hero-scan-note', scan.summary));
+
+        const footerBar = make('div', 'sc-mental-hero-footer');
+        const heroActions = make('div', 'sc-mental-hero-actions');
+        const refreshBtn = make('button', 'sc-deep-button', busy ? t('扫描中…', 'Scanning…') : t('刷新', 'Refresh'));
         refreshBtn.type = 'button'; refreshBtn.disabled = busy;
         refreshBtn.addEventListener('click', () => void load(), { signal: ctx.signal });
-        stTop.append(stLeft, refreshBtn);
+        const deepJumpBtn = make('button', 'sc-deep-button', t('深读排查', 'Deep scan'));
+        deepJumpBtn.type = 'button';
+        deepJumpBtn.addEventListener('click', () => {
+          root.querySelector?.('#sc-mental-deep')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        }, { signal: ctx.signal });
+        const personaBtn = make('button', 'sc-deep-button', t('性格侧写', 'Persona'));
+        personaBtn.type = 'button';
+        personaBtn.addEventListener('click', () => { ctx.navigate?.('persona'); }, { signal: ctx.signal });
+        heroActions.append(refreshBtn, deepJumpBtn, personaBtn);
+        const heroMeta = make('div', 'sc-mental-hero-meta');
+        heroMeta.textContent = [
+          t(`近记 ${fmt(rhythm.notesActive ?? 0)} 篇`, `${fmt(rhythm.notesActive ?? 0)} notes`),
+          t(`情绪 ${fmt(rhythm.moodRecords ?? 0)} 条`, `${fmt(rhythm.moodRecords ?? 0)} mood`),
+          scan ? t('含深读摘要', 'Deep scan included') : t('0 Token 本地只读', '0 tokens'),
+        ].join(' · ');
+        footerBar.append(heroActions, heroMeta);
+        heroMain.append(footerBar);
 
-        const stStats = make('div', 'sc-mental-stage-stats');
-        stStats.append(
-          make('span', 'sc-deep-chip', hasRt
-            ? t(`运行提示词 · ${rt.blockCount} 块 / ${fmt(activeTokens)} tok（${activeLevelLabel}）`, `Runtime prompts · ${rt.blockCount} blocks / ${fmt(activeTokens)} tok (${activeLevelLabel})`)
-            : t(`工作区估算 · ${fmt(activeTokens)} tok（${activeLevelLabel ?? ''}）`, `Workspace est. · ${fmt(activeTokens)} tok (${activeLevelLabel ?? ''})`)),
-          make('span', 'sc-deep-chip', t(`情绪样本 · ${fmt(rhythm.moodRecords ?? 0)} 条`, `Mood logs · ${fmt(rhythm.moodRecords ?? 0)}`)),
-          make('span', 'sc-deep-chip', cap.ready ? t(`深读通道 · ${cap.model ?? '就绪'}`, `Scan model · ${cap.model ?? 'Ready'}`) : t('深读通道 · 推荐复制排查包', 'Scan · Copy pack ready')),
-        );
-        stage.append(stTop, stStats);
-        root.append(stage);
+        const heroPanel = make('div', 'sc-mental-hero-panel');
+        for (const facet of summary.facets) {
+          const row = make('div', 'sc-mental-facet-row');
+          const left = make('span', 'sc-mental-facet-left');
+          const fDot = make('span', `sc-qa-dot sc-qa-dot-${facet.state}`);
+          fDot.setAttribute('aria-hidden', 'true');
+          left.append(fDot, make('span', 'sc-mental-facet-k', facet.label));
+          row.append(left, make('strong', 'sc-mental-facet-v', facet.value));
+          heroPanel.append(row);
+        }
+
+        hero.append(heroMain, heroPanel);
+        root.append(hero);
 
         if (notice) root.append(make('div', `sc-deep-callout${noticeTone === 'warn' ? ' sc-deep-callout-warn' : ''}`, notice));
 
-        // 2. 第二层：左栏（体量构成积木条 + 诊断准则） + 右栏（近期状态初筛）
-        const grid = make('div', 'sc-mental-grid');
-        const weightCard = make('section', 'sc-deep-card sc-mental-span-7');
+        if (qa?.items?.length) {
+          const qaWrap = make('section', 'sc-qa-wrap');
+          const qaHead = make('header', 'sc-qa-head');
+          const qaStatus = ['bad', 'warn', 'ok', 'unknown'].find((v) => qa.items.some((item) => item.status === v)) ?? 'unknown';
+          const qaDot = make('span', `sc-qa-dot sc-qa-dot-${qaStatus}`);
+          qaDot.setAttribute('role', 'img');
+          qaDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[qaStatus] ?? '待确认', qaStatus));
+          qaHead.append(make('h3', 'sc-qa-title', t('心理健康 · 4 问快诊', 'Wellbeing · Four quick questions')), qaDot);
+          qaWrap.append(qaHead);
+          if (qa.headline) qaWrap.append(make('p', 'sc-qa-headline', qa.headline));
+          const qaGrid = make('div', 'sc-qa-grid sc-qa-g2');
+          for (const item of qa.items) {
+            const card = make('article', 'sc-qa-item');
+            const st = ['ok', 'warn', 'bad'].includes(item.status) ? item.status : 'unknown';
+            const dot = make('span', `sc-qa-dot sc-qa-dot-${st}`);
+            dot.setAttribute('role', 'img');
+            dot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[st], st));
+            const copy = make('div', 'sc-qa-copy sc-mental-qa-copy');
+            copy.append(
+              make('span', 'sc-qa-question', item.question ?? ''),
+              make('p', 'sc-qa-answer sc-mental-qa-answer', item.answer ?? ''),
+              make('p', 'sc-qa-detail', item.detail ?? ''),
+            );
+            if (item.tip) copy.append(make('p', 'sc-mental-qa-tip', item.tip));
+            if (Array.isArray(item.snippets) && item.snippets.length) {
+              const inline = make('details', 'sc-qa-inline-drawer');
+              inline.append(make('summary', '', t(`查看命中明细（${item.snippets.length} 处） ▾`, `View matches (${item.snippets.length}) ▾`)));
+              const sList = make('div', 'sc-qa-inline-list');
+              for (const s of item.snippets) {
+                const row = make('div', 'sc-qa-inline-row');
+                const say = make('p', 'sc-fish-quote-say');
+                const quoteStr = String(s.quote ?? '');
+                const hitStr = String(s.hit ?? '');
+                const idx = hitStr ? quoteStr.indexOf(hitStr) : -1;
+                if (idx >= 0) {
+                  if (idx > 0) say.append(document.createTextNode(quoteStr.slice(0, idx)));
+                  say.append(make('u', '', hitStr));
+                  if (idx + hitStr.length < quoteStr.length) say.append(document.createTextNode(quoteStr.slice(idx + hitStr.length)));
+                } else say.textContent = quoteStr;
+                row.append(say, make('small', 'sc-fish-quote-meta', [s.label, s.source].filter(Boolean).join(' · ')));
+                sList.append(row);
+              }
+              inline.append(sList);
+              copy.append(inline);
+            } else if (item.targetLabel && item.targetView) {
+              const go = make('button', 'sc-qa-go', item.targetLabel);
+              go.type = 'button';
+              go.addEventListener('click', () => { ctx.navigate?.(item.targetView); }, { signal: ctx.signal });
+              copy.append(go);
+            }
+            card.append(dot, copy);
+            qaGrid.append(card);
+          }
+          qaWrap.append(qaGrid);
+          root.append(qaWrap);
+        }
+
+        if (fb) {
+          const fishBar = make('details', 'sc-mental-fish-bar');
+          const sum = make('summary', 'sc-mental-fish-summary');
+          const fst = ['ok', 'warn', 'bad'].includes(fb.status) ? fb.status : 'unknown';
+          const fDot = make('span', `sc-qa-dot sc-qa-dot-${fst}`);
+          fDot.setAttribute('role', 'img');
+          fDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[fst], fst));
+          const left = make('span', 'sc-mental-fish-left');
+          left.append(fDot, make('strong', '', t('说话味道 · 本地鱼八股', 'Speech tone · Formulaic check')));
+          const right = make('span', 'sc-mental-fish-right');
+          const hitTxt = fb.status === 'insufficient'
+            ? t(`样本 ${fmt(fb.scannedSamples ?? 0)}`, `${fmt(fb.scannedSamples ?? 0)} samples`)
+            : t(`命中 ${fmt(fb.hitCount ?? 0)} / 样本 ${fmt(fb.scannedSamples ?? 0)}`, `${fmt(fb.hitCount ?? 0)} hits / ${fmt(fb.scannedSamples ?? 0)} samples`);
+          right.append(document.createTextNode(hitTxt), make('span', 'sc-mental-drawer-hint', t('展开 ▾', 'Expand ▾')));
+          sum.append(left, right);
+          fishBar.append(sum);
+          const fishBody = make('div', 'sc-mental-fish-body');
+          if (fb.headline) fishBody.append(make('p', 'sc-qa-detail', fb.headline));
+          if (fb.snippets?.length) {
+            for (const s of fb.snippets.slice(0, 3)) {
+              const qBox = make('div', 'sc-fish-quote');
+              const sayP = make('p', 'sc-fish-quote-say');
+              const quoteStr = String(s.quote ?? '');
+              const hitStr = String(s.hit ?? '');
+              const idx = hitStr ? quoteStr.indexOf(hitStr) : -1;
+              if (idx >= 0) {
+                if (idx > 0) sayP.append(document.createTextNode(quoteStr.slice(0, idx)));
+                sayP.append(make('u', '', hitStr));
+                if (idx + hitStr.length < quoteStr.length) sayP.append(document.createTextNode(quoteStr.slice(idx + hitStr.length)));
+              } else {
+                sayP.textContent = quoteStr;
+              }
+              qBox.append(sayP);
+              const metaParts = [s.label, s.source, s.date].filter(Boolean);
+              if (metaParts.length) qBox.append(make('p', 'sc-fish-quote-meta', metaParts.join(' · ')));
+              fishBody.append(qBox);
+            }
+          } else if (fb.limitations) {
+            fishBody.append(make('p', 'sc-qa-detail', fb.limitations));
+          }
+          fishBar.append(fishBody);
+          root.append(fishBar);
+        }
+
+        // 2. 第二层：全宽对称双区体量卡（左区占比构成 · 右区谁占得最多，彻底消灭空白与缺角）
+        const weightCard = make('section', 'sc-deep-card sc-mental-weight-card');
         const wHead = make('div', 'sc-mental-card-head');
         const wTitle = make('div');
         wTitle.append(
           make('h3', '', t('提示词与记忆体量构成', 'Prompt & memory composition')),
           make('p', 'sc-mental-sub', hasRt
-            ? t(`已对齐 ${name} 运行中 ${rt.blockCount} 块完整提示词，直观对比各部分占比`, `Aligned with ${name}'s ${rt.blockCount} live runtime prompt blocks`)
-            : t('基于本地工作区材料只读估算（零 Token），看清是谁撑胖了前缀', 'Local read-only estimate (0 tokens) showing what fills context')),
+            ? t(`已对齐 ${name} 运行中 ${rt.blockCount} 块完整提示词`, `Aligned with ${name}'s ${rt.blockCount} live prompt blocks`)
+            : t('基于工作区档案估算，看清是谁撑胖了前缀', 'Workspace estimate showing what fills context')),
         );
         const wScore = make('div', 'sc-mental-score');
-        wScore.append(make('strong', '', `${fmt(activeTokens)} tok`), make('span', `sc-deep-badge sc-deep-badge-${activeLevel === 'heavy' ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
+        const wScoreTop = make('div', 'sc-mental-score-top');
+        const primaryMetric = hasRt && rt.windowPct !== null ? `${rt.windowPct}%` : `${fmt(activeTokens)} tok`;
+        wScoreTop.append(make('strong', '', primaryMetric), make('span', `sc-deep-badge sc-deep-badge-${activeLevel === 'heavy' ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
+        wScore.append(wScoreTop);
+        if (hasRt && rt.contextWindow && rt.windowPct !== null) {
+          const winK = `${Math.round(rt.contextWindow / 1000)}k`;
+          wScore.append(make('span', 'sc-mental-score-sub', t(`${fmt(activeTokens)} tok · ${rt.blockCount} 块 / ${winK} 窗口`, `${fmt(activeTokens)} tok · ${rt.blockCount} blocks / ${winK} window`)));
+          const wTrack = make('div', 'sc-mental-win-track');
+          const wFill = make('div', `sc-mental-win-fill${activeLevel === 'heavy' ? ' sc-mental-win-fill-warn' : ''}`);
+          wFill.style.width = `${Math.max(2, Math.min(100, rt.windowPct))}%`;
+          wTrack.append(wFill);
+          wScore.append(wTrack);
+        }
         wHead.append(wTitle, wScore);
         weightCard.append(wHead);
 
+        const segClass = (key, idx) => ({
+          system: 'sc-mental-seg-0',
+          persona: 'sc-mental-seg-1',
+          worldLife: 'sc-mental-seg-2',
+          worldSocial: 'sc-mental-seg-3',
+          worldTools: 'sc-mental-seg-4',
+          notes: 'sc-mental-seg-5',
+        })[key] ?? `sc-mental-seg-${idx % 6}`;
+
+        const split = make('div', 'sc-mental-weight-split');
+        const leftZone = make('div', 'sc-mental-weight-col');
+        leftZone.append(make('div', 'sc-mental-col-label', t('占比构成', 'Category share')));
         const segs = hasRt ? rt.segments : (weight.items ?? []);
         const bar = make('div', 'sc-mental-stack-bar');
         const legend = make('div', 'sc-mental-legend');
         segs.forEach((item, idx) => {
           const pct = Math.max(0, Math.min(100, Number(item.pct) || 0));
-          const cls = `sc-mental-seg-${idx % 5}`;
+          const cls = segClass(item.key, idx);
           if (pct > 0) {
             const seg = make('div', `sc-mental-stack-seg ${cls}`);
             seg.style.width = `${pct}%`;
@@ -2940,12 +3375,54 @@ function makeMentalCheckupPanel() {
           leg.append(left, make('b', '', `${fmt(item.estTokens)} tok (${pct}%)`));
           legend.append(leg);
         });
-        weightCard.append(bar, legend);
+        leftZone.append(bar, legend);
 
-        // 诊断准则与数据源说明（渐进式专业依据）
+        const rightZone = make('div', 'sc-mental-weight-col');
+        rightZone.append(make('div', 'sc-mental-col-label', t('谁占得最多', 'Largest blocks')));
+        if (hasRt && Array.isArray(rt.topBlocks) && rt.topBlocks.length) {
+          const maxTok = Math.max(1, Number(rt.topBlocks[0]?.estTokens) || 1);
+          const topList = make('div', 'sc-mental-top-list');
+          rt.topBlocks.slice(0, 3).forEach((blk, rank) => {
+            const row = make('div', 'sc-mental-top-row');
+            const rowTop = make('div', 'sc-mental-top-meta');
+            const nameWrap = make('span', 'sc-mental-top-name');
+            nameWrap.append(document.createTextNode(blk.title ?? ''), make('small', '', blk.bucketLabel ?? ''));
+            rowTop.append(nameWrap, make('b', '', `${fmt(blk.estTokens)} tok (${blk.pct ?? 0}%)`));
+            const track = make('div', 'sc-mental-top-track');
+            const fill = make('div', `sc-mental-top-fill sc-mental-mono-${rank}`);
+            fill.style.width = `${Math.max(4, Math.min(100, Math.round((blk.estTokens / maxTok) * 100)))}%`;
+            track.append(fill);
+            row.append(rowTop, track);
+            topList.append(row);
+          });
+          rightZone.append(topList);
+          const rest = rt.topBlocks.slice(3);
+          if (rest.length) {
+            rightZone.append(make('p', 'sc-mental-top-rest', `${t('其余前列：', 'Next: ')}${rest.map((b) => `${b.title} ${fmt(b.estTokens)} tok`).join(' · ')}`));
+          }
+        } else {
+          rightZone.append(make('p', 'sc-mental-sub', t('离线或无运行提示词时展示静态工作区占比。', 'Showing static workspace estimates while live runtime blocks are unavailable.')));
+        }
+        if (hasRt && rt.localExtraTokens > 0) {
+          const extra = make('div', 'sc-mental-extra');
+          const extraLabel = make('span', '', t('+ 工作区档案（PARTNER / notes 等，另计）', '+ Workspace files (counted separately)'));
+          extraLabel.title = t('不混入运行中提示词块分档', 'Counted separately from live prompt blocks');
+          extra.append(extraLabel, make('b', '', `≈ ${fmt(rt.localExtraTokens)} tok`));
+          rightZone.append(extra);
+        }
+        if (hasRt && rt.sourceDiffNote) {
+          rightZone.append(make('div', 'sc-mental-diff-note', rt.sourceDiffNote));
+        }
+
+        split.append(leftZone, rightZone);
+        weightCard.append(split);
+        const weightAdvice = hasRt ? rt.advice : weight.advice;
+        if (weightAdvice) weightCard.append(make('div', 'sc-mental-advice-note', weightAdvice));
+
+        // 诊断准则与数据源说明（通栏统一折叠）
         const critDrawer = make('details', 'sc-mental-drawer');
         const critSum = make('summary');
-        critSum.append(make('span', '', t('诊断准则与数据源说明（4 项核心排查依据）', 'Diagnostic criteria & data sources')), make('span', 'sc-mental-drawer-hint', t('展开详情 ▾', 'Details ▾')));
+        critSum.append(make('span', '', t('诊断准则与数据源说明', 'Diagnostic criteria & sources')), make('span', 'sc-mental-drawer-hint', t('展开 ▾', 'Expand ▾')));
         critDrawer.append(critSum);
         const critGrid = make('div', 'sc-mental-criteria-grid');
         for (const [ct, cd] of [
@@ -2960,44 +3437,80 @@ function makeMentalCheckupPanel() {
         }
         critDrawer.append(critGrid);
         weightCard.append(critDrawer);
-
-        // 右栏：近期状态初筛（零 Token）
-        const rhythmCard = make('section', 'sc-deep-card sc-mental-span-5 sc-mental-rhythm');
-        rhythmCard.append(make('h3', '', t('近期状态初筛（零 Token）', 'Recent rhythm check (0 tokens)')),
-          make('p', 'sc-mental-sub', t('基于本地工作区与近窗口只读统计', 'Read-only stats from local workspace & recent logs')));
-        const rList = make('div', 'sc-mental-rhythm-list');
-        const newestTxt = rhythm.newestNoteAt ? new Date(rhythm.newestNoteAt).toLocaleDateString(zh ? 'zh-CN' : 'en-US') : t('暂无近期笔记', 'No recent notes');
-        for (const [k, sDesc, v] of [
-          [t('情绪标注样本', 'Emotion entries'), t('来自本地记忆情绪轨迹记录', 'From local memory emotion logs'), rhythm.moodRecords ? t(`${fmt(rhythm.moodRecords)} 条`, `${fmt(rhythm.moodRecords)}`) : t('暂无标注', 'None')],
-          [t('记忆决策记录', 'Decision entries'), t('来自本地记忆决策日志', 'From local memory decision logs'), rhythm.decisionRecords ? t(`${fmt(rhythm.decisionRecords)} 条`, `${fmt(rhythm.decisionRecords)}`) : t('暂无记录', 'None')],
-          [t('近期笔记活跃度', 'Recent notes'), t(`最近更新：${newestTxt}`, `Latest: ${newestTxt}`), rhythm.notesActive ? t(`已扫 ${fmt(rhythm.notesActive)} 篇`, `${fmt(rhythm.notesActive)} notes`) : t('未发现', 'None')],
-        ]) {
-          const item = make('div', 'sc-mental-rhythm-item');
-          const left = make('div'); left.append(make('span', 'sc-mental-rhythm-k', k), make('small', '', sDesc));
-          item.append(left, make('b', '', v));
-          rList.append(item);
-        }
-        rhythmCard.append(rList, make('p', 'sc-deep-footnote', t('本地初筛只报客观事实；要查看原话线索与规则冲突，请使用下方无打扰深层排查。', 'Local metrics report facts only. Use non-intrusive deep review below for quotes and rule conflicts.')));
-        grid.append(weightCard, rhythmCard);
-        root.append(grid);
+        root.append(weightCard);
 
         // 3. 第三层：无打扰深层心理与提示词排查（双出口 + 完整 9 项选材网格）
         const scanCard = make('section', 'sc-deep-card sc-mental-scan-card');
-        const scHead = make('div', 'sc-mental-card-head');
+        scanCard.id = 'sc-mental-deep';
+        const scTop = make('div', 'sc-mental-scan-top');
         const scTitle = make('div');
-        scTitle.append(make('h3', '', t('无打扰深层心理与提示词排查（双出口）', 'Non-intrusive wellbeing & prompt review (dual mode)')),
-          make('p', 'sc-mental-sub', t('已内置《人设维护清单》5 维审阅提示词并自动脱敏密钥/手机号；可本机单次深读，或零消耗复制排查包交给外部 AI。', 'Includes 5-dimension prompt audit rules and automatic secret redaction. Run locally or copy pack for external AI.')));
+        scTitle.append(make('h3', '', t('无打扰深层心理与提示词排查', 'Non-intrusive wellbeing & prompt review')),
+          make('p', 'sc-mental-sub', t('想彻底查一遍“规矩有没有写打架、日记里有没有隐藏委屈”又不想打扰日常聊天？按下面 3 步就能零成本交给 AI 审一遍（密钥和手机号会自动抹掉，绝不写入持久记忆）。', 'Want a thorough check for rule conflicts or hidden stress without spending tokens or touching memory? Follow the 3 steps below (secrets are automatically redacted).')));
         let selCount = 0, selChars = 0, selTok = 0;
         for (const f of files) {
           if (selectedIds?.has(f.id) && f.exists) { selCount += 1; selChars += f.chars; selTok += f.estTokens; }
         }
-        scHead.append(scTitle, make('span', 'sc-deep-chip', t(`已选 ${selCount} 项 · 约 ${fmt(selChars)} 字（≈ ${fmt(selTok)} tok）`, `Selected ${selCount} · ~${fmt(selChars)} chars (~${fmt(selTok)} tok)`)));
-        scanCard.append(scHead);
+        const actions = make('div', 'sc-deep-actions');
+        const preferCopy = !cap.ready || recommendPack;
+        const btnCopy = make('button', `sc-deep-button${preferCopy ? ' sc-deep-button-primary' : ''}`, t('一键复制排查包（推荐 · 0 消耗）', 'Copy review pack (0 tokens)'));
+        btnCopy.type = 'button';
+        btnCopy.disabled = busy || selCount === 0;
+        btnCopy.addEventListener('click', () => void runBuildPack(), { signal: ctx.signal });
+
+        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('本机隔离深读（单次请求）', 'Run isolated scan'));
+        btnDeep.type = 'button';
+        btnDeep.disabled = busy || !cap.ready || !consent || selCount === 0;
+        btnDeep.addEventListener('click', () => void runDeepScan(), { signal: ctx.signal });
+
+        if (preferCopy) actions.append(btnCopy, btnDeep);
+        else actions.append(btnDeep, btnCopy);
+        scTop.append(scTitle, actions);
+        scanCard.append(scTop);
+
+        const guide = make('div', 'sc-mental-guide');
+        const guideSteps = [
+          [
+            '1',
+            t('点右上按钮一键打包（0 消耗）', 'Copy the redacted review pack'),
+            t(`会连同排查提问词、人设规则与近期手账一起复制；如果本页支持直连，也可勾选下方确认框用「本机隔离深读」。`, `Copies audit instructions plus redacted rules & notes at 0 token cost—or enable the checkbox below to run locally if supported.`),
+          ],
+          [
+            '2',
+            t('切到外部 AI 开新对话粘贴', 'Paste in an external AI new chat'),
+            t(`打开网页版 DeepSeek、豆包、Kimi 或 ChatGPT 新建对话，直接粘贴发送即可（别发进和 ${name} 的日常主对话，以免污染记忆）。`, `Open a fresh chat in ChatGPT, Claude, or DeepSeek and paste directly (do not paste inside ${name}'s main chat).`),
+          ],
+          [
+            '3',
+            t('照着人话建议微调几条规矩', 'Review findings and trim gently'),
+            t('外部 AI 会挑出互相打架或多余的禁令，给出具体增删建议；看着合理再去工作区文件手动调整即可。', 'The AI will highlight conflicting rules, overthinking triggers, and gentle trims you can apply manually if helpful.'),
+          ],
+        ];
+        for (const [num, gTitle, gDesc] of guideSteps) {
+          const step = make('div', 'sc-mental-guide-step');
+          const head = make('div', 'sc-mental-guide-head');
+          head.append(make('span', 'sc-mental-guide-num', num), make('strong', '', gTitle));
+          step.append(head, make('p', '', gDesc));
+          guide.append(step);
+        }
+        scanCard.append(guide);
+
+        if (!cap.ready) {
+          const reason = cap.blockers?.[0] ? errLabel(cap.blockers[0]) : t('当前配置不支持隔离直连，请使用「一键复制排查包」（零消耗）。', 'Isolated scan unavailable for current provider; use Copy Review Pack (0 tokens).');
+          scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', reason));
+        } else {
+          const consentLabel = make('label', 'sc-deep-consent');
+          const consentCheck = make('input'); consentCheck.type = 'checkbox';
+          consentCheck.checked = consent;
+          consentCheck.disabled = busy;
+          consentCheck.addEventListener('change', () => { consent = consentCheck.checked; paint(); }, { signal: ctx.signal });
+          consentLabel.append(consentCheck, make('span', '', t('确认将所选材料的脱敏文本作为单次独立请求发给当前模型（绝不落盘；复制排查包零消耗）。', 'Confirm sending redacted items as a single isolated request (never saved to disk; Copy Pack uses 0 tokens).')));
+          scanCard.append(consentLabel);
+        }
 
         const filesDrawer = make('details', 'sc-mental-drawer');
         const filesSum = make('summary');
         filesSum.append(
-          make('span', '', t(`查看或调整排查材料（共 ${files.length} 项可选 · 默认已勾选核心运行块与记忆）`, `Inspect or select materials (${files.length} items)`)),
+          make('span', '', t(`查看或调整排查材料（已选 ${selCount}/${files.length} 项 · 约 ${fmt(selChars)} 字 ≈ ${fmt(selTok)} tok）`, `Materials (${selCount}/${files.length} selected · ~${fmt(selChars)} chars ≈ ${fmt(selTok)} tok)`)),
           make('span', 'sc-mental-drawer-hint', t('展开选材网格 ▾', 'Select files ▾')),
         );
         filesDrawer.append(filesSum);
@@ -3022,33 +3535,6 @@ function makeMentalCheckupPanel() {
         filesDrawer.append(fileGrid);
         scanCard.append(filesDrawer);
 
-        if (!cap.ready) {
-          const reason = cap.blockers?.[0] ? errLabel(cap.blockers[0]) : t('当前配置不支持隔离直连，请使用下方「一键复制无打扰排查包」（零消耗）。', 'Isolated model call unavailable for current provider; use Copy Review Pack below (0 tokens).');
-          scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', reason));
-        }
-
-        const consentLabel = make('label', 'sc-deep-consent');
-        const consentCheck = make('input'); consentCheck.type = 'checkbox';
-        consentCheck.checked = consent;
-        consentCheck.disabled = busy || !cap.ready;
-        consentCheck.addEventListener('change', () => { consent = consentCheck.checked; paint(); }, { signal: ctx.signal });
-        consentLabel.append(consentCheck, make('span', '', t('我已知晓「本机隔离深读」会把勾选材料的脱敏内容作为单次独立请求发给当前模型并消耗少量 Token（绝不落盘）；若用「复制排查包」则完全不发请求、零消耗。', 'I understand Isolated Scan sends redacted selected items as a single isolated request (never saved to disk); Copy Pack consumes 0 tokens.')));
-
-        const actions = make('div', 'sc-deep-actions');
-        const preferCopy = !cap.ready || recommendPack;
-        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('开始本机隔离深读（单次请求）', 'Run isolated wellbeing scan'));
-        btnDeep.type = 'button';
-        btnDeep.disabled = busy || !cap.ready || !consent || selCount === 0;
-        btnDeep.addEventListener('click', () => void runDeepScan(), { signal: ctx.signal });
-
-        const btnCopy = make('button', `sc-deep-button${preferCopy ? ' sc-deep-button-primary' : ''}`, t('一键复制无打扰排查包（零 Token · 外部 AI 可用）', 'Copy non-intrusive review pack (0 tokens)'));
-        btnCopy.type = 'button';
-        btnCopy.disabled = busy || selCount === 0;
-        btnCopy.addEventListener('click', () => void runBuildPack(), { signal: ctx.signal });
-
-        actions.append(btnDeep, btnCopy);
-        scanCard.append(consentLabel, actions);
-
         if (copiedPack) {
           const ta = make('textarea', 'sc-mental-copy-box');
           ta.readOnly = true; ta.rows = 6; ta.value = copiedPack;
@@ -3056,38 +3542,124 @@ function makeMentalCheckupPanel() {
         }
         root.append(scanCard);
 
-        // 4. 第四层：深层排查体检单（仅内存保留本次脱敏结果）
+        // 4. 第四层：深层排查体检单（精装目录式排版：单行总评栏 + 无底色引文线 + 严重度/来源/建议改法 + 可勾选行动清单）
         if (scan) {
           const repCard = make('section', 'sc-deep-card sc-mental-report-card');
-          const rHead = make('div', 'sc-mental-card-head');
-          rHead.append(make('h3', '', t('最近一次深层排查体检单', 'Latest wellbeing review report')),
-            make('span', 'sc-mental-sub', t('仅呈现原话证据与调整建议 · 绝不自动修改文件', 'Shows redacted quotes & suggestions only · never edits files')));
+          const moodBadgeMap = {
+            healthy: ['ok', t('状态舒展', 'Comfortable')],
+            attention: ['warn', t('建议留意', 'Worth noting')],
+            concern: ['bad', t('建议多关心', 'Needs attention')],
+          };
+          const [repTone, repBadge] = moodBadgeMap[scan.moodLevel] ?? moodBadgeMap.attention;
+          const rHead = make('div', 'sc-mental-rep-head');
+          const rHeadLeft = make('div', 'sc-mental-rep-title-wrap');
+          const rTopLine = make('div', 'sc-mental-rep-topline');
+          rTopLine.append(
+            make('span', `sc-mental-pill sc-mental-pill-${repTone}`, repBadge),
+            make('h3', '', scan.headline || t('最近一次深层排查体检单', 'Latest wellbeing review report')),
+          );
+          const scanTime = last?.generatedAt ? new Date(last.generatedAt).toLocaleTimeString(zh ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' }) : '';
+          const tokInfo = Number.isFinite(last?.usage?.inputTokens)
+            ? `${fmt(last.usage.inputTokens)} / ${fmt(last.usage.outputTokens ?? 0)} tok`
+            : '';
+          const metaParts = [
+            last?.scannedFiles ? t(`已扫 ${fmt(last.scannedFiles)} 份材料`, `${fmt(last.scannedFiles)} items scanned`) : '',
+            tokInfo,
+            scanTime ? t(`生成于 ${scanTime}`, `at ${scanTime}`) : '',
+            t('零落盘隔离生成', 'In-memory only'),
+          ].filter(Boolean);
+          rHeadLeft.append(rTopLine, make('div', 'sc-mental-rep-meta', metaParts.join(' · ')));
+
+          const copyRepBtn = make('button', 'sc-deep-button', t('复制体检单', 'Copy report'));
+          copyRepBtn.type = 'button';
+          copyRepBtn.addEventListener('click', async () => {
+            const lines = [
+              `# ${t('深层心理与提示词体检单', 'Wellbeing & Prompt Deep Review')} [${repBadge}]`,
+              scan.headline ? `> ${scan.headline}` : '',
+              scan.summary || '',
+              '',
+              `## ${t('01 · 情绪与安全感（原话摘录）', '01 · Emotional security & excerpts')}`,
+              ...(scan.quotes?.length
+                ? scan.quotes.map((q) => `- 「${q.excerpt}」 (${q.source || 'workspace'})${q.note ? ` — ${q.note}` : ''}`)
+                : [t('（暂无直接情绪原话摘录）', '(No direct emotional excerpts found)')]),
+              '',
+              `## ${t('02 · 防打架与防脑补诊断', '02 · Prompt conflict & overthinking check')}`,
+              ...(scan.conflicts?.length
+                ? scan.conflicts.map((c, i) => `${i + 1}. [${c.severity || 'medium'}] ${c.title}${c.sources ? ` (${c.sources})` : ''}\n   ${c.detail}${c.action ? `\n   ${t('建议改法', 'Action')}: ${c.action}` : ''}`)
+                : [t('（未发现明显冲突约束）', '(No obvious conflicts found)')]),
+              '',
+              `## ${t('03 · 温柔减负与相处清单', '03 · Care & decluttering checklist')}`,
+              ...(scan.careTips?.length ? scan.careTips.map((tip, i) => `- [ ] ${String(i + 1).padStart(2, '0')} ${tip}`) : []),
+            ].filter((x) => x !== undefined);
+            const ok = await writeClipboard(lines.join('\n'));
+            setNotice(
+              ok
+                ? t('已复制 Markdown 版深层排查体检单到剪贴板，可直接保存或分享给助手协助调整。', 'Copied Markdown review report to clipboard.')
+                : t('浏览器禁止自动写入剪贴板，请手动选中复制。', 'Clipboard access blocked.'),
+              ok ? 'plain' : 'warn',
+            );
+            paint();
+          }, { signal: ctx.signal });
+          rHead.append(rHeadLeft, copyRepBtn);
           repCard.append(rHead);
+          if (scan.summary) repCard.append(make('p', 'sc-mental-rep-summary', scan.summary));
+
+          const makeSecHead = (numStr, labelStr, countStr) => {
+            const sh = make('div', 'sc-mental-sec-head');
+            sh.append(make('span', 'sc-mental-sec-num', numStr), make('h4', '', labelStr));
+            if (countStr) sh.append(make('span', 'sc-mental-sec-count', countStr));
+            return sh;
+          };
 
           const qSec = make('div', 'sc-mental-sec');
-          qSec.append(make('h4', '', t('一、情绪与关系安全感（原话摘录）', '1. Emotional security & direct excerpts')));
+          qSec.append(makeSecHead('01', t('情绪与关系安全感 · 原话摘录', 'Emotional security · Excerpts'),
+            scan.quotes?.length ? t(`${scan.quotes.length} 条`, `${scan.quotes.length}`) : ''));
           if (scan.quotes?.length) {
+            const qList = make('div', 'sc-mental-quote-list');
             for (const q of scan.quotes) {
-              const barQ = make('div', `sc-mental-quote${scan.moodLevel === 'healthy' ? ' sc-mental-quote-ok' : ''}`);
+              const row = make('div', `sc-mental-quote-line${scan.moodLevel === 'healthy' ? ' sc-mental-quote-line-ok' : ''}`);
               const top = make('div', 'sc-mental-quote-top');
-              top.append(make('strong', '', q.excerpt), make('small', '', q.source || 'workspace'));
-              barQ.append(top);
-              if (q.note) barQ.append(make('p', '', q.note));
-              qSec.append(barQ);
+              top.append(make('strong', '', `「${q.excerpt}」`), make('span', 'sc-mental-source-pill', q.source || 'workspace'));
+              row.append(top);
+              if (q.note) row.append(make('p', '', q.note));
+              qList.append(row);
             }
+            qSec.append(qList);
           } else {
-            qSec.append(make('p', 'sc-mental-empty', t('本次所选材料中未检索到直接的情绪自述原话（仅凭当前材料不能单独判断真实情绪，请确认已勾选近期日记与交接记录）。', 'No direct emotional excerpts found in selected materials (cannot conclude emotional state without note/handoff evidence).')));
+            qSec.append(make('p', 'sc-mental-empty', t('本次所选材料中未检索到直接的情绪自述原话（仅凭规则文件不能单独判断真实情绪，请确认已勾选 notes/ 与 HANDOFF.md）。', 'No direct emotional excerpts found in selected materials (cannot infer mood from rules alone; verify notes/ and HANDOFF.md are selected).')));
           }
           repCard.append(qSec);
 
           const cSec = make('div', 'sc-mental-sec');
-          cSec.append(make('h4', '', t('二、提示词与记忆「防打架 / 防脑补」排查', '2. Prompt conflict & overthinking check')));
+          cSec.append(makeSecHead('02', t('提示词与记忆 · 防打架 / 防脑补诊断', 'Prompt & memory · Conflict & overthinking check'),
+            scan.conflicts?.length ? t(`${scan.conflicts.length} 项`, `${scan.conflicts.length}`) : ''));
           if (scan.conflicts?.length) {
+            const sevLabelMap = {
+              high: ['bad', t('优先', 'High')],
+              medium: ['warn', t('留意', 'Med')],
+              low: ['unknown', t('轻度', 'Low')],
+            };
+            const cList = make('div', 'sc-mental-conflict-list');
             for (const c of scan.conflicts) {
-              const box = make('div', 'sc-mental-conflict');
-              box.append(make('strong', '', c.title), make('p', '', c.detail));
-              cSec.append(box);
+              const [dotTone, sevTxt] = sevLabelMap[c.severity] ?? sevLabelMap.medium;
+              const box = make('div', 'sc-mental-conflict-row');
+              const cTop = make('div', 'sc-mental-conflict-top');
+              const cLeft = make('div', 'sc-mental-conflict-title');
+              const dot = make('span', `sc-qa-dot sc-qa-dot-${dotTone}`);
+              dot.setAttribute('aria-hidden', 'true');
+              cLeft.append(dot, make('span', 'sc-mental-sev-tag', sevTxt), make('strong', '', c.title));
+              cTop.append(cLeft);
+              if (c.sources) cTop.append(make('span', 'sc-mental-source-pill', c.sources));
+              box.append(cTop);
+              if (c.detail) box.append(make('p', 'sc-mental-conflict-detail', c.detail));
+              if (c.action) {
+                const act = make('div', 'sc-mental-action-hint');
+                act.append(make('span', 'sc-mental-action-arrow', t('改法建议 →', 'Action →')), document.createTextNode(` ${c.action}`));
+                box.append(act);
+              }
+              cList.append(box);
             }
+            cSec.append(cList);
           } else {
             cSec.append(make('p', 'sc-mental-empty', t('未发现明显冲突约束或容易诱发过度脑补的抽象条款。', 'No obvious rule conflicts or vague overthinking triggers found.')));
           }
@@ -3095,10 +3667,28 @@ function makeMentalCheckupPanel() {
 
           if (scan.careTips?.length) {
             const tSec = make('div', 'sc-mental-sec');
-            tSec.append(make('h4', '', t('三、给主人的相处与减负建议', '3. Practical care & decluttering suggestions')));
-            const ul = make('ul', 'sc-mental-tips');
-            for (const tip of scan.careTips) ul.append(make('li', '', tip));
-            tSec.append(ul);
+            tSec.append(makeSecHead('03', t('温柔减负与相处清单', 'Gentle care & decluttering checklist'),
+              t(`${scan.careTips.length} 步`, `${scan.careTips.length}`)));
+            const tipList = make('div', 'sc-mental-tip-list');
+            const scanKey = last?.generatedAt || 'current';
+            scan.careTips.forEach((tip, idx) => {
+              const key = `${scanKey}:${idx}`;
+              const checked = checkedTips.has(key);
+              const label = make('label', `sc-mental-tip-row${checked ? ' sc-mental-tip-done' : ''}`);
+              const cb = make('input'); cb.type = 'checkbox'; cb.checked = checked;
+              cb.addEventListener('change', () => {
+                if (cb.checked) checkedTips.add(key);
+                else checkedTips.delete(key);
+                paint();
+              }, { signal: ctx.signal });
+              label.append(
+                cb,
+                make('span', 'sc-mental-tip-idx', String(idx + 1).padStart(2, '0')),
+                make('span', 'sc-mental-tip-text', tip),
+              );
+              tipList.append(label);
+            });
+            tSec.append(tipList);
             repCard.append(tSec);
           }
           root.append(repCard);
@@ -3115,6 +3705,83 @@ function makeMentalCheckupPanel() {
 /* GROUPED_UI_START */
 /** Navigation within one COO panel; all transport stays on the parent panel. */
 let groupedPanelSerial = 0;
+function renderQaStrip(qa, { zh = true, title = '', subtitle = '', columns = 2, onNavigate = null, onNotice = null } = {}) {
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag); node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const dot = (status) => {
+    const value = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
+    const node = el('span', `sc-qa-dot sc-qa-dot-${value}`);
+    node.setAttribute('role', 'img');
+    node.setAttribute('aria-label', zh ? ({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[value] : value);
+    return node;
+  };
+  const wrap = el('section', 'sc-qa-wrap');
+  const status = qa?.status ?? ['bad', 'warn', 'ok', 'unknown'].find(value => qa?.items?.some(item => item.status === value));
+  const tone = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
+  wrap.classList.add(`sc-qa-wrap-${tone}`);
+  const head = el('header', 'sc-qa-head');
+  head.append(el('h3', 'sc-qa-title', title || (zh ? '运行健康 · 4 问快诊' : 'Operational health · Four quick questions')), dot(status));
+  wrap.append(head);
+  if (subtitle) wrap.append(el('p', 'sc-qa-subtitle', subtitle));
+  if (qa?.headline) wrap.append(el('p', 'sc-qa-headline', qa.headline));
+  const grid = el('div', `sc-qa-grid sc-qa-g${columns === 3 ? 3 : 2}`);
+  for (const item of qa?.items ?? []) {
+    const card = el('article', 'sc-qa-item');
+    const copy = el('div', 'sc-qa-copy');
+    const question = el('span', 'sc-qa-question');
+    question.append(dot(item.status), el('span', 'sc-qa-question-text', item.question));
+    copy.append(question, el('p', 'sc-qa-answer', item.answer), el('p', 'sc-qa-detail', item.detail));
+    if (item.targetLabel && item.targetView) {
+      const label = String(item.targetLabel);
+      const go = el('button', 'sc-qa-go');
+      go.type = 'button';
+      go.append(el('span', 'sc-qa-go-text', label));
+      if (!/→\s*$/.test(label)) {
+        const arrow = el('span', 'sc-qa-go-arrow', ' →'); arrow.setAttribute('aria-hidden', 'true'); go.append(arrow);
+      }
+      go.addEventListener('click', () => {
+        if (item.targetView !== 'deep-checkup') return onNavigate?.(item.targetView);
+        const message = zh ? '想进一步排查，可以打开顶部「深度体检」页签。' : 'For a closer look, open the Deep checkup tab at the top.';
+        if (onNotice) return onNotice(message, card);
+        let notice = Array.from(copy.children).find(node => node.className === 'sc-qa-notice');
+        if (!notice) { notice = el('p', 'sc-qa-notice'); notice.setAttribute('role', 'status'); copy.append(notice); }
+        notice.textContent = message;
+      });
+      copy.append(go);
+    }
+    card.append(copy); grid.append(card);
+  }
+  wrap.append(grid); return wrap;
+}
+
+function enhanceHardwarePanel(basePanel) {
+  return { ...basePanel, async mount(ctx) {
+    await basePanel.mount(ctx);
+    if (ctx.signal?.aborted) return;
+    const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+    let res;
+    try { res = await ctx.invoke('operationalQa', [zh ? 'zh' : 'en']); }
+    catch { return; }
+    if (ctx.signal?.aborted || !res?.qa) return;
+    const strip = renderQaStrip(res.qa, { zh, onNavigate(view) {
+      if (['tokens', 'memory-coverage', 'context-fit'].includes(view)) return ctx.navigate?.(view);
+    } });
+    const findHero = (root) => {
+      if (String(root.className).split(/\s+/).includes('sc-hero')) return root;
+      for (const node of root.children ?? []) { const found = findHero(node); if (found) return found; }
+      return null;
+    };
+    const hero = findHero(ctx.root);
+    if (hero?.parentNode) {
+      const siblings = Array.from(hero.parentNode.children);
+      hero.parentNode.insertBefore(strip, siblings[siblings.indexOf(hero) + 1] ?? null);
+    } else ctx.root.append(strip);
+  } };
+}
+
 function makeGroupedPanel(baseId, panels) {
   let remembered = baseId === 'persona' ? 'mental-checkup' : baseId;
   return { async mount(ctx) {
@@ -3136,7 +3803,7 @@ function makeGroupedPanel(baseId, panels) {
     help.type = 'button'; help.id = `${id}-help`; help.setAttribute('aria-controls', content.id);
     const buttons = new Map();
     const tabEntries = baseId === 'hardware'
-      ? [['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'], ['memory-coverage', zh ? '记忆状态' : 'Memory status']]
+      ? [['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'], ['memory-coverage', zh ? '记忆状态' : 'Memory status'], ['context-fit', zh ? '上下文适配' : 'Context fit']]
       : baseId === 'persona'
         ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '性格侧写' : 'Persona profile']]
         : null;
@@ -3166,11 +3833,15 @@ function makeGroupedPanel(baseId, panels) {
       const mountRoot = el('div', 'sc-group-body');
       if (tabEntries || isHelp) {
         mountRoot.setAttribute('role', 'tabpanel');
-        mountRoot.setAttribute('aria-labelledby', isHelp ? help.id : buttons.get(key).id);
+        const btn = buttons.get(key);
+        if (isHelp) mountRoot.setAttribute('aria-labelledby', help.id);
+        else if (btn) mountRoot.setAttribute('aria-labelledby', btn.id);
+        else mountRoot.setAttribute('aria-label', zh ? '运行健康详情' : 'Operational health details');
       }
       content.replaceChildren(mountRoot);
       const childCtx = {
         ...ctx, root: mountRoot, signal,
+        navigate(view) { return select(view); },
         async invoke(method, args = []) {
           if (isHelp) method = ({ report: 'methodReport', text: 'methodText', refresh: 'methodRefresh' })[method] ?? method;
           return ctx.invoke(method, args);
@@ -3192,7 +3863,7 @@ function makeGroupedPanel(baseId, panels) {
 }
 
 const groupedViews = {
-  hardware: makePanel(renderHardware), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
+  hardware: enhanceHardwarePanel(makePanel(renderHardware)), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
   'deep-checkup': makeDeepCheckupPanel(), tokens: makePassivePanel('tokens'),
   'memory-coverage': makePassivePanel('memory'), 'context-fit': makePassivePanel('context')
 };

@@ -71,29 +71,45 @@ export function buildProfile(memory, language, activity, quiz) {
   let rhythmSummary = '';
   let rhythmRank = 0;
 
+  const turns = activity?.turns;
+  const turnsReady = Number.isFinite(turns?.totalRounds) && turns.totalRounds >= 20
+    && Number.isFinite(turns?.repliedRounds) && turns.repliedRounds >= 0 && turns.repliedRounds <= turns.totalRounds
+    && Number.isFinite(turns?.replyRate) && turns.replyRate >= 0 && turns.replyRate <= 1;
+  const clampedTurnRate = turnsReady ? Math.max(0, Math.min(1, turns.replyRate)) : null;
+  if (turnsReady) {
+    speech.push(zh
+      ? `实测对话轮次里，${turns.repliedRounds}/${turns.totalRounds} 轮选择了开口回应（${percent(clampedTurnRate)}%）。`
+      : `Across ${turns.totalRounds} observed conversation turns, ${turns.repliedRounds} replied (${percent(clampedTurnRate)}%).`);
+  }
   if (stats?.all.total) {
     const { all, addressed, unaddressed, day, night } = stats;
     speech.push(zh ? `${all.total} 条判断里，有 ${all.replies} 次倾向接话（${percent(rate(all))}%）。`
       : `${all.replies} of ${all.total} decisions favoured replying (${percent(rate(all))}%).`);
-    speech.push(zh ? '记录的是接话判断，尚未核对实际发言。' : 'These are reply decisions. Sent messages have not been verified.');
+    speech.push(zh ? '以上接话判断尚未单独核对每次是否发出。' : 'Decision counts alone have not been cross-checked against final sent turns.');
     if (stats.blocked?.total) speech.push(zh
       ? `另有 ${stats.blocked.total} 次判断带有系统拦截记录，未计入性格判断。`
       : `${stats.blocked.total} decisions carried system-block markers and were excluded from personality estimates.`);
-    if (ready(all, MIN_DECISIONS)) {
+    if (turnsReady) {
+      const tRate = turns.replyRate;
+      speechSummary = zh
+        ? (tRate <= 0.25 ? '多数轮次里保持安静，挑着重要的接话。' : tRate >= 0.65 ? '有互动时很常主动回应。' : '有时会接话，也常自主保持安静。')
+        : (tRate <= 0.25 ? 'Mostly stays quiet across turns and chimes in selectively.' : tRate >= 0.65 ? 'Frequently chooses to reply during interactions.' : 'Balances replying with quiet turns.');
+      speechRank = 3;
+    } else if (ready(all, MIN_DECISIONS)) {
       if (strongContrast(addressed, unaddressed)) {
         speech.push(zh ? `群聊中，被点名时 ${addressed.replies}/${addressed.total} 次倾向接话，没被点名时是 ${unaddressed.replies}/${unaddressed.total} 次。`
           : `In groups: ${addressed.replies}/${addressed.total} when addressed and ${unaddressed.replies}/${unaddressed.total} otherwise.`);
         const addressedMore = rate(addressed) > rate(unaddressed);
         speechSummary = zh
-          ? addressedMore ? '平时未必接话，在群里被叫到时更常选择回应。' : '在群里没被点名时，她反而更常选择接话。'
-          : addressedMore ? 'She is more inclined to reply when addressed in a group.' : 'In groups, she is more inclined to chime in when she is not addressed.';
+          ? addressedMore ? '按判断记录，平时未必接话，在群里被叫到时更常回应。' : '按判断记录，群里没被点名时反而更倾向接话。'
+          : addressedMore ? 'Decision logs lean toward replying when addressed in a group.' : 'Decision logs lean toward chiming in even when not addressed.';
         speechRank = 4;
       } else {
         const value = rate(all);
-        speechSummary = zh ? value <= 0.25 ? '多数判断里，她较少选择接话。'
-          : value >= 0.65 ? '有互动时，她常常会选择接话。' : '她有时会选择接话，也常选择略过。'
-          : value <= 0.25 ? 'Most of the time her reply decision is to stay quiet.'
-          : value >= 0.65 ? 'She often chooses to reply when there is an interaction.' : 'She sometimes joins in and sometimes lets the conversation pass.';
+        speechSummary = zh ? value <= 0.25 ? '按判断记录，多数时候偏向不主动接话。'
+          : value >= 0.65 ? '按判断记录，遇到互动常倾向接话。' : '按判断记录，有时倾向接话，也常选择略过。'
+          : value <= 0.25 ? 'Decision logs mostly favour staying quiet.'
+          : value >= 0.65 ? 'Decision logs often favour replying.' : 'Decision logs alternate between replying and staying quiet.';
         speechRank = 2;
       }
     }
@@ -103,10 +119,16 @@ export function buildProfile(memory, language, activity, quiz) {
       rhythm.push(zh ? `白天 ${day.replies}/${day.total} 次倾向接话，夜间与清晨 ${night.replies}/${night.total} 次。`
         : `Reply decisions: ${day.replies}/${day.total} during the day and ${night.replies}/${night.total} overnight.`);
       const overnightMore = rate(night) > rate(day);
-      rhythmSummary = zh ? overnightMore ? '夜间和清晨碰到互动时，她比白天更常选择接话。' : '碰到互动时，她白天比夜间和清晨更常选择接话。'
-        : overnightMore ? 'When there is an interaction, she is more inclined to reply overnight.' : 'When there is an interaction, she is more inclined to reply during the day.';
+      rhythmSummary = zh ? overnightMore ? '夜间和清晨碰到互动时，比白天更常选择接话。' : '碰到互动时，白天比夜间和清晨更常选择接话。'
+        : overnightMore ? 'More inclined to reply overnight when an interaction occurs.' : 'More inclined to reply during the day when an interaction occurs.';
       rhythmRank = 3;
     }
+  } else if (turnsReady) {
+    const tRate = turns.replyRate;
+    speechSummary = zh
+      ? (tRate <= 0.25 ? '多数轮次里保持安静，挑着重要的接话。' : tRate >= 0.65 ? '有互动时很常主动回应。' : '有时会接话，也常自主保持安静。')
+      : (tRate <= 0.25 ? 'Mostly stays quiet across turns and chimes in selectively.' : tRate >= 0.65 ? 'Frequently chooses to reply during interactions.' : 'Balances replying with quiet turns.');
+    speechRank = 3;
   }
   if (!stats?.all.total && stats?.blocked?.total) speech.push(zh
     ? `本期 ${stats.blocked.total} 次判断都带有系统拦截记录，无法据此判断接话习惯。`

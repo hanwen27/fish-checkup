@@ -63,3 +63,29 @@ test('memory view automatically discovers localhost extensions and falls back to
   assert.equal(fallback.inventory.rows[0].enabled, null);
   assert.equal(fallback.inventory.rows[0].version, null);
 });
+
+test('discoverWebPort skips sibling instance on 17788 and locks onto port hosting self-checkup', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'checkup-dualport-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'companion'));
+  writeFileSync(join(dir, 'companion', 'config.json'), JSON.stringify({ web: { port: 17788 } }));
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === 'http://127.0.0.1:17788/api/extensions') {
+      return new Response(JSON.stringify({ extensions: [{ worldId: 'other', name: 'other', loaded: true }] }));
+    }
+    if (url === 'http://127.0.0.1:17789/api/extensions') {
+      return new Response(JSON.stringify({
+        extensions: [
+          { worldId: 'self-checkup', name: 'cortico-world-self-checkup', loaded: true, label: '体检报告', kind: 'world' },
+          { worldId: 'fishtools', name: 'cortico-world-fishtools', loaded: true, label: '鱼脑', kind: 'world', description: 'memory' },
+        ],
+      }));
+    }
+    throw Error('offline');
+  });
+  const world = new CheckupWorld({ cfg: { enabled: true }, botDir: dir, dataDir: dir, homeDir: dir, memoryDir: dir });
+  t.after(() => world.stop());
+  const report = (await world.invoke('hardware', 'passiveReport', [])).report.memory;
+  assert.equal(report.rows.find((row) => row.id === 'fishtools')?.name, '鱼脑');
+  assert.equal(report.rows.find((row) => row.id === 'fishtools')?.enabled, true);
+});

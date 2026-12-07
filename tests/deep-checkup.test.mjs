@@ -305,3 +305,23 @@ test('unreadable saved state blocks a new paid run instead of silently discardin
   assert.deepEqual(engine.preflight().blockers, ['storage-invalid']);
   assert.equal(count(), 0);
 });
+
+test('deepMemoryScope excludes self-checkup itself and deepReportText avoids duplicate coverageSummary', async () => {
+  const { deepMemoryScope, deepReportText, DEEP_DISCLOSURE } = await import('../src/deep-checkup.mjs');
+  const scope = deepMemoryScope({
+    status: 'ready',
+    rows: [
+      { id: 'self-checkup', name: 'cortico-world-self-checkup', label: '体检报告', description: '包含记忆状态体检', enabled: true },
+      { id: 'fishtools', name: 'cortico-world-fishtools', label: '鱼脑', description: '记忆插件', enabled: true },
+    ],
+  });
+  assert.match(scope.explanation, /记忆相关 1 个/);
+  assert.match(scope.explanation, /不含真实系统前缀/);
+  assert.match(DEEP_DISCLOSURE[3], /\/api\/extensions/);
+
+  const { engine } = fixture();
+  launch(engine); await engine.task;
+  const txt = deepReportText(engine.run, null);
+  const matches = txt.match(/本轮覆盖 /g) ?? [];
+  assert.equal(matches.length, 1);
+});

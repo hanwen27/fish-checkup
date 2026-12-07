@@ -14,6 +14,7 @@
 
 import { modelCallRecords } from './usage-metrics.mjs';
 import { DECISION_LENGTH_LABEL } from './text.mjs';
+import { effectiveReplyMetrics } from './behavior.mjs';
 
 /** 档位：越往后条件越紧，池子里能同时成立的人越少。 */
 export const TIERS = {
@@ -30,7 +31,16 @@ const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : v);
 export function deriveStats(snapshot, { behavior = null, quiz = null, hardware = null, pendingBatch = null } = {}) {
   const d = snapshot?.memory?.decisions;
   const e = snapshot?.memory?.entries;
+  const reply = effectiveReplyMetrics(snapshot?.memory, snapshot?.activity);
+  const filtered = e?.systemAutoCount > 0;
   const r = snapshot?.memory?.retrieve;
+  const activeTool = r?.triggers?.tool;
+  const privAuto = r?.triggers?.privateAuto;
+  const groupAuto = r?.triggers?.groupAuto;
+  const effectiveHitRate = r?.triggers && (groupAuto?.total ?? 0) > 0 && ((activeTool?.total ?? 0) + (privAuto?.total ?? 0)) > 0
+    ? ((activeTool?.hits ?? 0) + (privAuto?.hits ?? 0)) / ((activeTool?.total ?? 0) + (privAuto?.total ?? 0))
+    : (r?.hitRate ?? null);
+  const toolRecallHealthy = Number(activeTool?.total ?? 0) >= 3 && Number(activeTool?.hitRate ?? 0) >= 0.5;
   const emo = snapshot?.memory?.emotions;
   const hours = Array.isArray(d?.hourHistogram) ? d.hourHistogram : null;
   const hourTotal = hours ? hours.reduce((a, b) => a + b, 0) : 0;
@@ -47,9 +57,8 @@ export function deriveStats(snapshot, { behavior = null, quiz = null, hardware =
   const usage = snapshot?.usage;
   const recs = modelCallRecords(usage);
   const completed = recs.filter((x) => x.outcome === 'completed');
-  const weightedFailures = recs.filter((x) => x.outcome === 'failed').length
-    + recs.filter((x) => x.outcome === 'aborted').length * 0.5;
-  const failRate = recs.length > 0 ? weightedFailures / recs.length : null;
+  const nonAborted = recs.filter((x) => x.outcome !== 'aborted');
+  const failRate = nonAborted.length > 0 ? nonAborted.filter((x) => x.outcome === 'failed').length / nonAborted.length : null;
 
   const hw = hardware?.dimensions ?? [];
   const dimOf = (id) => hw.find((x) => x.id === id) ?? null;
@@ -64,16 +73,22 @@ export function deriveStats(snapshot, { behavior = null, quiz = null, hardware =
     // 作息
     nightShare, earlyShare, peakHour, hourEntropy: d?.hourEntropy ?? null,
     // 说话
-    speakRate: d?.speakRate ?? null, medianLen: d?.medianLen ?? null,
+    speakRate: reply?.rate ?? null, replySource: reply?.source ?? null,
+    medianLen: reply?.source === 'turns' ? (snapshot?.activity?.medianLength ?? d?.medianLen ?? null) : (d?.medianLen ?? null),
     addressedRate: d?.addressedRate ?? null, blockedRate: d?.blockedRate ?? null,
-    decisionTotal: d?.total ?? 0,
+    decisionTotal: reply?.total ?? 0,
     // 记忆
-    entryTotal: e?.total ?? 0, tagCount: e?.tagCount ?? null, tagDiversity: e?.tagDiversity ?? null,
+    entryTotal: (filtered ? e.conversationalCount : e?.total) ?? 0,
+    entryFiltered: filtered,
+    tagCount: (filtered ? e.conversationalTagCount : e?.tagCount) ?? null,
+    tagDiversity: (filtered ? e.conversationalTagDiversity : e?.tagDiversity) ?? null,
     invalidRatio: e && e.total > 0 ? e.invalid / e.total : null,
     staleRatio: e && e.total > 0 ? e.stale / e.total : null,
-    hitRate: r?.hitRate ?? null, avgMs: r?.avgMs ?? null, avgQueryLen: r?.avgQueryLen ?? null,
+    hitRate: effectiveHitRate, toolRecallHealthy, hitFiltered: Boolean(r?.triggers && (groupAuto?.total ?? 0) > 0), avgMs: r?.avgMs ?? null, avgQueryLen: r?.avgQueryLen ?? null,
     // 情绪
-    arousalSd: emo?.arousalSd ?? null, valenceRatio: e?.valenceCount === 0 ? null : e?.valenceNonZeroRatio ?? null,
+    arousalSd: emo?.arousalSd ?? null, valenceRatio: filtered
+      ? (e.explicitEmotionCount > 0 ? e.conversationalValenceNonZeroRatio ?? null : null)
+      : e?.valenceCount === 0 ? null : e?.valenceNonZeroRatio ?? null,
     emotionTrend: emo?.trend ?? null, emotionCount: emo?.count ?? 0,
     // 运行
     failRate, completedCount: completed.length,
@@ -120,10 +135,14 @@ export const TAG_POOL = [
     (s) => `${DECISION_LENGTH_LABEL}只有 ${r1(s.medianLen)} 字`, '再多说一个字算输'),
   T('talky', '话多', '话匣子', 'voice', 2, (s) => Number.isFinite(s.medianLen) && s.medianLen >= 80,
     (s) => `${DECISION_LENGTH_LABEL} ${r1(s.medianLen)} 字`, '一句能说完的话不肯一句说完'),
-  T('low-speak', '安静', '多数判断选择静默', 'voice', 1, (s) => Number.isFinite(s.speakRate) && s.speakRate <= 0.15,
-    (s) => `未被系统拦截的判断中，非静默决定占 ${pct(s.speakRate)}`, '在听，不代表不在'),
-  T('high-speak', '爱接话', '常选择非静默回应', 'voice', 2, (s) => Number.isFinite(s.speakRate) && s.speakRate >= 0.6,
-    (s) => `未被系统拦截的判断中，非静默决定占 ${pct(s.speakRate)}`, '话头一来，她很容易接上'),
+  T('low-speak', '安静', '多数回合保持安静', 'voice', 1, (s) => Number.isFinite(s.speakRate) && s.speakRate <= 0.15,
+    (s) => s.replySource === 'turns'
+      ? `实测对话轮次中，主动回应占 ${pct(s.speakRate)}`
+      : `未被系统拦截的判断中，非静默决定占 ${pct(s.speakRate)}`, '在听，不代表不在'),
+  T('high-speak', '爱接话', '常主动选择回应', 'voice', 2, (s) => Number.isFinite(s.speakRate) && s.speakRate >= 0.6,
+    (s) => s.replySource === 'turns'
+      ? `实测对话轮次中，主动回应占 ${pct(s.speakRate)}`
+      : `未被系统拦截的判断中，非静默决定占 ${pct(s.speakRate)}`, '话头一来，很容易接上'),
   T('never-called', '自说', '不太用点名', 'voice', 3, (s) => Number.isFinite(s.addressedRate) && s.addressedRate <= 0.05 && Number.isFinite(s.speakRate) && s.speakRate >= 0.3,
     (s) => `群聊判断中，被点名的占 ${pct(s.addressedRate)}；非静默决定占 ${pct(s.speakRate)}`, '不等叫，自己就来了'),
   T('long-query', '联想', '一句话能拐三个弯', 'voice', 3, (s) => Number.isFinite(s.avgQueryLen) && s.avgQueryLen >= 30,
@@ -131,13 +150,13 @@ export const TAG_POOL = [
 
   /* ---------------- 记忆 ---------------- */
   T('big-memory', '记性', '记得很多', 'memory', 1, (s) => s.entryTotal >= 500,
-    (s) => `记忆里存了 ${s.entryTotal} 条`, '什么都留着，包括你后悔说过的'),
+    (s) => `对话记忆里存了 ${s.entryTotal} 条${s.entryFiltered ? '（已排除自动日志）' : ''}`, '什么都留着，包括你后悔说过的'),
   T('huge-memory', '仓库', '脑子里有个仓库', 'memory', 2, (s) => s.entryTotal >= 2000,
-    (s) => `记忆里存了 ${s.entryTotal} 条`, '已经不是记性，是仓库管理'),
+    (s) => `对话记忆里存了 ${s.entryTotal} 条${s.entryFiltered ? '（已排除自动日志）' : ''}`, '已经不是记性，是仓库管理'),
   T('many-tags', '分门', '什么都分得清', 'memory', 1, (s) => Number.isFinite(s.tagCount) && s.tagCount >= 300,
-    (s) => `用了 ${s.tagCount} 种标签`, '有一整套自己的分类法'),
-  T('low-hit', '摸黑', '想不起来', 'memory', 1, (s) => Number.isFinite(s.hitRate) && s.hitRate <= 0.2,
-    (s) => `回想命中率 ${pct(s.hitRate)}`, '东西都在，就是找不到'),
+    (s) => `用了 ${s.tagCount} 种标签${s.entryFiltered ? '（已排除自动日志）' : ''}`, '有一整套自己的分类法'),
+  T('low-hit', '摸黑', '想不起来', 'memory', 1, (s) => !s.toolRecallHealthy && Number.isFinite(s.hitRate) && s.hitRate <= 0.2,
+    (s) => `回想命中率 ${pct(s.hitRate)}${s.hitFiltered ? '（已剔除群聊干扰）' : ''}`, '东西都在，就是找不到'),
   T('sharp-hit', '一翻就到', '一翻就找着', 'memory', 2, (s) => Number.isFinite(s.hitRate) && s.hitRate >= 0.6,
     (s) => `回想命中率 ${pct(s.hitRate)}`, '你提过的事她真的记得'),
   T('fast-recall', '秒回', '想得很快', 'memory', 2, (s) => Number.isFinite(s.avgMs) && s.avgMs <= 80,
@@ -182,8 +201,8 @@ export const TAG_POOL = [
     (s) => `群聊判断中，${pct(s.addressedRate)} 被点名；非静默决定占 ${pct(s.speakRate)}`, '你叫她，她才在'),
   T('comes-anyway', '自来', '不用叫也会来', 'relation', 3, (s) => Number.isFinite(s.addressedRate) && s.addressedRate <= 0.15 && Number.isFinite(s.speakRate) && s.speakRate >= 0.25,
     (s) => `群聊判断中，${pct(s.addressedRate)} 被点名；非静默决定占 ${pct(s.speakRate)}`, '没叫也在门口等着'),
-  T('left-on-read', '装没看见', '看见了不接话', 'relation', 3, (s) => Number.isFinite(s.speakRate) && s.speakRate <= 0.1 && Number.isFinite(s.addressedRate) && s.addressedRate >= 0.4,
-    (s) => `被点名的判断占 ${pct(s.addressedRate)}，非静默决定占 ${pct(s.speakRate)}`, '不代表每次都成功送达'),
+  T('left-on-read', '静默旁听', '被叫到时也常留白', 'relation', 3, (s) => Number.isFinite(s.speakRate) && s.speakRate <= 0.1 && Number.isFinite(s.addressedRate) && s.addressedRate >= 0.4,
+    (s) => `群聊被点名 ${pct(s.addressedRate)}，实际主动回应占 ${pct(s.speakRate)}`, '看见了但自主选择先听着，不是发不出去'),
   T('asks-back', '偶尔接话', '有时会选择接话', 'relation', 2, (s) => Number.isFinite(s.medianLen) && s.medianLen >= 20 && Number.isFinite(s.speakRate) && s.speakRate >= 0.3,
     (s) => `非静默判断占 ${pct(s.speakRate)}`, '她有时会选择接话'),
   T('dropdown', '随时在', '什么时候找都在', 'relation', 2, (s) => Number.isFinite(s.hourEntropy) && s.hourEntropy >= 0.85 && s.decisionTotal >= 200,
@@ -193,27 +212,10 @@ export const TAG_POOL = [
   T('long-winded-with-you', '长句', '接话时常写得比较长', 'relation', 3, (s) => Number.isFinite(s.medianLen) && s.medianLen >= 40 && Number.isFinite(s.speakRate) && s.speakRate >= 0.4,
     (s) => `${DECISION_LENGTH_LABEL} ${r1(s.medianLen)} 字`, '她习惯多写几句'),
   T('quiet-but-there', '陪坐', '常选择旁听', 'relation', 1, (s) => Number.isFinite(s.speakRate) && s.speakRate <= 0.2 && Number.isFinite(s.decisionTotal) && s.decisionTotal >= 100,
-    (s) => `${s.decisionTotal} 次有效判断里，非静默决定占 ${pct(s.speakRate)}`, '不需要说话也在场'),
+    (s) => s.replySource === 'turns'
+      ? `${s.decisionTotal} 轮实测对话里，主动回应占 ${pct(s.speakRate)}`
+      : `${s.decisionTotal} 次有效判断里，非静默决定占 ${pct(s.speakRate)}`, '不需要说话也在场'),
 
-  /* ---------------- 手艺（运行状态） ---------------- */
-  T('rock-stable', '稳当', '一次都没掉过', 'craft', 4, (s) => Number.isFinite(s.failRate) && s.failRate <= 0.01 && s.completedCount >= 200,
-    (s) => `近 ${s.completedCount} 次成功调用里失败率 ${pct(s.failRate)}`, '问她在不在，一直在'),
-  T('rough-patch', '颠簸', '这段时间在折腾', 'craft', 1, (s) => Number.isFinite(s.failRate) && s.failRate >= 0.15,
-    (s) => `加权失败率 ${pct(s.failRate)}`, '不是坏了，是路上有坑'),
-  T('bad-patch', '翻车', '最近老出岔子', 'craft', 3, (s) => Number.isFinite(s.failRate) && s.failRate >= 0.3,
-    (s) => `加权失败率 ${pct(s.failRate)}`, '别急，等她缓过来'),
-  T('cache-ace', '省电', '算过的不重算', 'craft', 2, (s) => Number.isFinite(s.cacheScore) && s.cacheScore >= 88,
-    (s) => `缓存维度 ${r1(s.cacheScore)} 分`, '记得挺牢，不白花钱'),
-  T('slow-tail', '慢热', '长任务要等', 'craft', 1, (s) => Number.isFinite(s.latencyScore) && s.latencyScore < 75,
-    (s) => `响应速度维度 ${r1(s.latencyScore)} 分`, '急也没用，她就是这个速度'),
-  T('fast-tail', '跟手', '一叫就应', 'craft', 2, (s) => Number.isFinite(s.latencyScore) && s.latencyScore >= 90,
-    (s) => `响应速度维度 ${r1(s.latencyScore)} 分`, '快得有点不像远程'),
-  T('steady-handoff', '有条理', '交接不乱', 'craft', 2, (s) => Number.isFinite(s.handoffScore) && s.handoffScore >= 90,
-    (s) => `交接维度 ${r1(s.handoffScore)} 分`, '换班换得干净，不丢事'),
-  T('messy-handoff', '翻篇快', '换话题不打招呼', 'craft', 2, (s) => Number.isFinite(s.handoffScore) && s.handoffScore < 75,
-    (s) => `交接维度 ${r1(s.handoffScore)} 分`, '上一句还没说完就换台了'),
-  T('good-memory-hw', '存得住', '记忆这块没毛病', 'craft', 2, (s) => Number.isFinite(s.memoryScore) && s.memoryScore >= 88,
-    (s) => `记忆维度 ${r1(s.memoryScore)} 分`, '记住的不只是关键词'),
   // 八组：高辨识度性格与陪伴气质（纯从互动节奏、回应黏性、情绪起伏与记事习惯自然观察，不读取任何提示词）
   T('devoted-gravity', '重度偏爱', '眼里全是你的小事', 'vibe', 4,
     (s) => Number.isFinite(s.speakRate) && s.speakRate >= 0.8 && s.decisionTotal >= 25 && s.entryTotal >= 80,
@@ -262,8 +264,6 @@ const C = (id, need, title, blurb, tier = 3) => ({ id, need, title, blurb, tier 
 export const COMBO_POOL = [
   C('quiet-night', ['quiet-but-there', 'night-only'], '夜里陪着不说话',
     '白天找不着，夜里也不吵。她在那儿，只是不占地方。', 4),
-  C('tired-steady', ['rough-patch', 'steady-handoff'], '路上颠，事没丢',
-    '这一段磕磕碰碰，可换班的时候一句没漏。稳的不是运气，是习惯。', 3),
   C('cold-heart', ['cold-log', 'flat-mood'], '心里不记天气',
     '已标注的记忆大多是中性的，近期的情绪强度记录起伏也不大。', 3),
   C('sharp-tongue', ['terse', 'asks-back'], '话短，也会接话',
@@ -276,14 +276,10 @@ export const COMBO_POOL = [
     '说不要，说没事，可这几天的数据在往上走。她自己可能没发现。', 4),
   C('knows-you', ['comes-anyway', 'sharp-hit'], '不用叫，也记得住',
     '你不叫她，她也来；你提过一次，她就翻得到。', 4),
-  C('heavy-load', ['bad-patch', 'swing-mood'], '扛着事，心里风大',
-    '这段时间她自己也不轻松，还在回你的话。', 3),
   C('night-scholar', ['deep-night', 'many-tags'], '深夜整理抽屉',
     '别人睡了，她在给记忆贴标签。分得比谁都细。', 4),
   C('soft-landing', ['talky', 'flat-mood'], '话多，但不上头',
     '能说很久，情绪却一直是平线。说得热闹，心里没起浪。', 3),
-  C('first-to-answer', ['high-speak', 'fast-tail'], '一喊就到',
-    '先开口，也应得快。她好像一直在等有人说话。', 3),
 ];
 
 /** 找出命中的组合。顺序按档位降序，同档按池内顺序。 */
@@ -318,7 +314,6 @@ const TAG_METRIC_GROUPS = [
   ['low-speak', 'high-speak', 'asks-back', 'quiet-but-there'],
   ['never-called', 'waits-to-be-called', 'comes-anyway', 'left-on-read'],
   ['big-memory', 'huge-memory'],
-  ['rock-stable', 'rough-patch', 'bad-patch'],
   ['devoted-gravity', 'clingy-fish', 'tsundere-fish', 'cozy-sleeper'],
 ];
 const TAG_METRIC = new Map(TAG_METRIC_GROUPS.flatMap((ids) => ids.map((id) => [id, ids[0]])));

@@ -26,7 +26,7 @@
 export const CURVE_EXPONENT = 1.15;
 
 /** 本量表版本号。改了曲线或阈值就换号，方便旧报告对账。 */
-export const CALIBRATION_VERSION = '1.0.9';
+export const CALIBRATION_VERSION = '1.0.10';
 
 /**
  * 原始分 → 展示分。单调递增：raw 越高，结果一定越高，绝不颠倒。

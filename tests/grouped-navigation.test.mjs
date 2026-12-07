@@ -64,7 +64,7 @@ test('installed operational panel mounts real backend data in its three subpages
   ctx.invoke = (method, args = []) => world.invoke('hardware', method, args);
   await ui.panels.hardware.mount(ctx);
   assert.match(ctx.root.textContent, /稳定性/);
-  for (const [label, expected] of [['Token 消耗', /120/], ['记忆状态', /记忆来源与近期活跃|宿主清单/]]) {
+  for (const [label, expected] of [['Token 消耗', /120/], ['记忆状态', /记忆来源与近期活跃|宿主清单/], ['上下文适配', /输入水位尺|查看策略参数/]]) {
     await click(button(ctx.root, label));
     assert.match(ctx.root.textContent, expected);
     assert.doesNotMatch(ctx.root.textContent, /读取失败:|页面暂时无法加载|undefined|NaN/);
@@ -73,8 +73,8 @@ test('installed operational panel mounts real backend data in its three subpages
   assert.match(ctx.root.textContent, /性格分析与奇遇小测/);
   assert.equal(nodes(ctx.root).find(node => node.className === 'sc-group-tabs').hidden, true);
   await click(button(ctx.root, '返回体检'));
-  assert.equal(button(ctx.root, '上下文适配'), undefined);
-  assert.deepEqual(nodes(ctx.root).filter(node => node.className === 'sc-group-tab').map(node => node.textContent), ['总览', 'Token 消耗', '记忆状态']);
+  assert.ok(button(ctx.root, '上下文适配'));
+  assert.deepEqual(nodes(ctx.root).filter(node => node.className === 'sc-group-tab').map(node => node.textContent), ['总览', 'Token 消耗', '记忆状态', '上下文适配']);
   assert.equal(modelCalls(), 0);
 });
 
@@ -114,4 +114,41 @@ test('changing internal pages aborts the previous page and cancels its timers', 
   assert.equal(tokenPage.signal.aborted, true);
   await new Promise(resolve => setTimeout(resolve, 25)); assert.equal(ticks, 0);
   ctx._abort(); assert.equal(contexts.at(-1).child.signal.aborted, true);
+});
+
+test('operational QA strip mounts after hardware hero and navigates inside group without crashing', async t => {
+  const { world } = await fixture(t);
+  globalThis.document = new FakeDocument(); const ctx = makeCtx({}); t.after(() => ctx._abort());
+  const baseInvoke = (panel, method, args = []) => world.invoke(panel, method, args);
+  ctx.invoke = (method, args = []) => {
+    if (method === 'operationalQa') {
+      return {
+        ok: true,
+        qa: {
+          state: 'ready',
+          headline: '先看上下文与记忆：有几项值得调优。',
+          items: [
+            { id: 'slow', status: 'ok', question: '回复变慢了吗？', answer: '延迟平稳', detail: '近期无高耗时积压', targetView: null, targetLabel: null },
+            { id: 'cost', status: 'warn', question: '这几天变贵了吗？', answer: '缓存命中偏低', detail: '低于 60% 基准线', targetView: 'tokens', targetLabel: '查看 Token 消耗 →' },
+            { id: 'memory', status: 'warn', question: '好像记不住事？', answer: '漏召回偏高', detail: '可去实验室复测', targetView: 'deep-checkup', targetLabel: '建议去深度体检 →' },
+            { id: 'context', status: 'ok', question: '上下文设置合适吗？', answer: '14% 窗口内', detail: '占用平稳', targetView: 'context-fit', targetLabel: '查看上下文适配 →' },
+          ],
+        },
+      };
+    }
+    return baseInvoke('hardware', method, args);
+  };
+  await ui.panels.hardware.mount(ctx);
+  if (!nodes(ctx.root).some((n) => /运行健康 · 4 问快诊/.test(n.textContent ?? ''))) {
+    await click(button(ctx.root, '总览'));
+  }
+  assert.match(ctx.root.textContent, /运行健康 · 4 问快诊/);
+  assert.match(ctx.root.textContent, /缓存命中偏低/);
+  await click(button(ctx.root, '建议去深度体检 →'));
+  assert.match(ctx.root.textContent, /深度体检/);
+  await click(button(ctx.root, '查看上下文适配 →'));
+  assert.doesNotMatch(ctx.root.textContent, /页面暂时无法加载|undefined|NaN/);
+  await click(button(ctx.root, '总览'));
+  await click(button(ctx.root, '查看 Token 消耗 →'));
+  assert.match(ctx.root.textContent, /Token 消耗/);
 });

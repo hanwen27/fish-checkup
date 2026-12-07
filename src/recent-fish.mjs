@@ -3,10 +3,13 @@ import { observeVoice, summarizeVoice } from './fish-voice.mjs';
 import { observeMediaSpeech, observeMediaTool } from './fish-diary.mjs';
 
 const PLAY_WORLDS = {
+  fun: ['娱乐时间', 'Fun'],
+  socialmedia: ['小鲸鱼爱冲浪', 'Social media'],
   terrarium: ['鱼的小世界', 'Terrarium'],
-  eat: ['吃饭', 'Meals'],
-  feast: ['宴席', 'Feast'],
   starpost: ['星邮', 'Starpost'],
+  imggen: ['生图工作室', 'Image studio'],
+  parlor: ['客厅', 'Parlor'],
+  shop: ['鱼宝商城', 'Shop'],
   'bilibili-video': ['B站视频', 'Bilibili'],
 };
 
@@ -49,7 +52,17 @@ export function sampleRecentActivity(rows) {
   const sentDays = new Set();
   const topics = new Map();
   const voice = new Map();
-  for (const row of rows) {
+  const rounds = new Map();
+  for (const [idx, row] of rows.entries()) {
+    if (row && (!row.role || row.role === 'main')) {
+      const key = `${row.run ?? row.ts?.slice(0, 16) ?? idx}:${row.round ?? row.seq ?? idx}`;
+      const slot = rounds.get(key) ?? { sent: false, endTurn: false };
+      const ok = !row.failed && !row.result?.failed && !row.output?.failed;
+      if (ok && ((row.mod === 'qqbot' && row.tool === 'qq_send')
+        || (row.mod === 'console' && row.tool === 'console_send'))) slot.sent = true;
+      if (ok && !row.mod && row.tool === 'end_turn') slot.endTurn = true;
+      rounds.set(key, slot);
+    }
     if (!row || row.failed || row.result?.failed || row.output?.failed) continue;
     if (Object.hasOwn(PLAY_WORLDS, row.mod)) {
       plugins.set(row.mod, (plugins.get(row.mod) ?? 0) + 1);
@@ -87,7 +100,11 @@ export function sampleRecentActivity(rows) {
   }
   lengths.sort((a, b) => a - b);
   const half = Math.floor(lengths.length / 2);
+  const repliedRounds = [...rounds.values()].filter((slot) => slot.sent).length;
+  const silentRounds = [...rounds.values()].filter((slot) => !slot.sent && slot.endTurn).length;
+  const totalRounds = repliedRounds + silentRounds;
   return {
+    turns: { repliedRounds, silentRounds, totalRounds, replyRate: totalRounds > 0 ? repliedRounds / totalRounds : null },
     messages: lengths.length,
     voice: summarizeVoice(voice, lengths.length),
     topics: finishFishTopics(topics),
@@ -111,7 +128,7 @@ export function recentFacts(memory, activity, language) {
   const zh = language === 'zh';
   const result = [];
   const add = (id, icon, title, summary, theme) => result.push({ id, icon, title, summary, theme });
-  const [topic] = activity?.topics ?? [];
+  const topic = activity?.topics?.find((item) => item.id !== 'food' && item.id !== 'sweet') ?? activity?.topics?.[0];
   if (topic) {
     add('conversation-topic', 'speech', zh ? '最近常聊什么' : 'What she talks about', zh
       ? `她这阵子常聊「${topic.zh}」，发出的消息里有 ${topic.count} 条提到这类事。`
@@ -125,9 +142,9 @@ export function recentFacts(memory, activity, language) {
   }
   if (activity?.plugin) {
     const { name, count } = activity.plugin;
-    add('plugin', 'play', zh ? '最近去哪儿玩' : 'Where she has been playing', zh
-      ? `「${name[0]}」在娱乐插件里记录最多，成功调用 ${count} 次。`
-      : `${name[1]} led the leisure plugins with ${count} successful calls.`);
+    add('plugin', 'play', zh ? '最近常去的地方' : 'Where Coo hangs out', zh
+      ? `在交互与休闲世界里，「${name[0]}」记录最多，主动进入 ${count} 次。`
+      : `“${name[1]}” led interactive leisure worlds with ${count} active visits.`);
   }
   const entries = memory?.entries;
   for (const memory of entries?.recalledTopics ?? []) {

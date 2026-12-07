@@ -14,3 +14,22 @@ for (const [panel, headline] of [['tokens', 'Token 消耗'], ['memory-coverage',
     assert.doesNotMatch(ctx.root.textContent, /已检测.*鱼脑|记忆准确率|总体健康.*100/); ctx._abort();
   });
 }
+
+test('context-fit distinguishes tight target headroom from healthy P90 compaction range and avoids green/blue typo', async () => {
+  globalThis.document = new FakeDocument(); const ctx = makeCtx({});
+  const rep = collectPassiveDiagnostics({ dataDir: 'missing', snapshot: {} });
+  rep.context = {
+    ...rep.context,
+    configured: 256000, modelWindow: 256577, softRatio: 0.85, keepRatio: 0.25, softTarget: 217600,
+    estimatedMedianInput: 174600, p90Input: 213400, maxObservedInput: 281300, inputSamples: 2407,
+    scaleMax: 281300, samplesNearTarget: 180, handoffs: 26, handoffSource: 'ready',
+    medianToWindow: 174600 / 256577, p90ToWindow: 213400 / 256577, p90ToConfigured: 213400 / 256000,
+  };
+  ctx.invoke = async (method) => method === 'passiveReport' ? { ok: true, report: rep } : { ok: false };
+  await panels.panels['context-fit'].mount(ctx);
+  assert.match(ctx.root.textContent, /输出余量偏紧/);
+  assert.match(ctx.root.textContent, /≤ 230\.9K/);
+  assert.match(ctx.root.textContent, /蓝段为 0 → 中位 P50/);
+  assert.doesNotMatch(ctx.root.textContent, /绿段/);
+  ctx._abort();
+});

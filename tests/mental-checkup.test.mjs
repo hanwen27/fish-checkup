@@ -7,11 +7,126 @@ import {
   redactSensitiveText,
   collectWorkspaceWeight,
   collectMentalOverview,
+  collectRuntimePromptStats,
+  buildWellbeingQa,
   buildMentalPack,
   runMentalDeepScan,
 } from '../src/mental-checkup.mjs';
 import { collectPassiveDiagnostics } from '../src/passive-diagnostics.mjs';
 import { CheckupWorld } from '../src/world.ts';
+
+test('wellbeing QA preserves unknown data and the symmetric 4-item schema', (t) => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), 'coo-wellbeing-empty-'));
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const overview = collectMentalOverview({ workspaceDir, language: 'en' });
+  assert.equal(overview.fishBagu.status, 'insufficient');
+  assert.equal(overview.wellbeingQa.state, 'insufficient');
+  assert.deepEqual(overview.wellbeingQa.items.map((item) => item.id), ['rules', 'distress', 'mood', 'consistency']);
+  for (const item of overview.wellbeingQa.items) {
+    assert.equal(item.status, 'unknown');
+    assert.deepEqual(Object.keys(item), ['id', 'status', 'question', 'answer', 'detail', 'targetView', 'targetLabel']);
+  }
+  assert.match(overview.wellbeingQa.items[0].detail, /unknown/);
+  assert.doesNotMatch(JSON.stringify(overview.wellbeingQa), /[\u3400-\u9fff]|\b(?:she|her)\b/i);
+});
+
+test('overview integrates 4 wellbeing QA checks, secret redaction and code-fence filtering', (t) => {
+  const workspaceDir = makeWorkspace(t);
+  writeFileSync(join(workspaceDir, 'CONSTITUTION.md'), '```\n禁止示例代码块里不算数\n```\n> 引用也不算\n不要敷衍。不许说套话。\nAPI_KEY=super_secret_value_999');
+  writeFileSync(join(workspaceDir, 'HANDOFF.md'), '最近一切顺利，明天继续。\n');
+  writeFileSync(join(workspaceDir, 'notes', 'hurt.md'), '我最近有点怕被换掉，Bearer sk-secret-token-12345678 联系 me@example.com');
+  const snapshot = { memory: { emotions: { count: 6, meanValence: -0.3, trend: 'falling', arousalSd: 0.2 } } };
+  const personality = { anchors: { pairs: 2, agreeRate: 0.5 }, comparison: { perAxis: [{ axis: 'EI' }], meanDelta: 30 }, flags: [] };
+  for (const language of ['zh', 'en']) {
+    const overview = collectMentalOverview({ workspaceDir, snapshot, personality, companionName: 'Coo', language });
+    const qa = overview.wellbeingQa;
+    assert.equal(qa.state, 'ready');
+    assert.deepEqual(qa.items.map((item) => item.id), ['rules', 'distress', 'mood', 'consistency']);
+    assert.equal(qa.items[0].status, 'ok');
+    assert.equal(qa.items[1].status, 'warn');
+    assert.equal(qa.items[1].snippets.length, 1);
+    assert.doesNotMatch(JSON.stringify(qa), /sk-secret-token|super_secret_value|me@example\.com|[她它]|\b(?:she|her)\b/i);
+    assert.equal(qa.items[2].status, 'warn');
+    assert.equal(qa.items[3].status, 'warn');
+    assert.equal(qa.items[3].targetView, 'persona');
+    if (language === 'en') {
+      const uiOnly = {
+        ...qa,
+        items: qa.items.map((item) => ({
+          ...item,
+          snippets: (item.snippets || []).map(({ source, label }) => ({ source, label })),
+        })),
+      };
+      assert.doesNotMatch(JSON.stringify(uiOnly), /[\u3400-\u9fff]/);
+    }
+  }
+});
+
+test('wellbeing QA checks rule tightness thresholds, mood missingness and consistency thresholds', (t) => {
+  const workspaceDir = makeWorkspace(t);
+  const rules = Array.from({ length: 14 }, (_, idx) => `不要做第 ${idx} 件多余的事。`).join('\n');
+  writeFileSync(join(workspaceDir, 'CONSTITUTION.md'), rules);
+  const qa = buildWellbeingQa({
+    workspaceDir,
+    runtimeStats: { windowPct: 9.5 },
+    snapshot: { memory: { emotions: { meanValence: 0.1, trend: 'stable', arousalSd: 0.12 } } },
+    rhythm: { moodRecords: 10, notesActive: 2 },
+    personality: { anchors: { pairs: 2, agreeRate: 1 }, comparison: { perAxis: [{ axis: 'EI' }], meanDelta: 19 }, profile: { change: { now: '休息' } } },
+    companionName: 'Coo',
+    language: 'zh',
+  });
+  assert.equal(qa.items[0].status, 'warn');
+  assert.ok(qa.items[0].snippets.length > 0);
+  assert.equal(qa.items[1].status, 'ok');
+  assert.equal(qa.items[2].status, 'ok');
+  assert.equal(qa.items[3].status, 'ok');
+  assert.match(qa.items[3].question, /Coo/);
+
+  const missingMood = buildWellbeingQa({ rhythm: { moodRecords: 0, notesActive: 1 }, language: 'en' });
+  assert.equal(missingMood.items[2].status, 'unknown');
+  assert.match(missingMood.items[2].answer, /average is missing/);
+  assert.equal(missingMood.items[3].status, 'unknown');
+
+  const partialDir = makeWorkspace(t);
+  const sharedRule = Array.from({ length: 8 }, (_, idx) => `不要做第 ${idx} 件重复规则。`).join('\n');
+  writeFileSync(join(partialDir, 'CONSTITUTION.md'), sharedRule);
+  writeFileSync(join(partialDir, 'notes', 'en-note.md'), 'Lately I feel useless even when things stay quiet.');
+  const deduped = buildWellbeingQa({
+    workspaceDir: partialDir,
+    runtimePrompts: { blocks: [{ key: 'constitution', title: 'CONSTITUTION', content: sharedRule }] },
+    rhythm: { moodRecords: 5, notesActive: 1 },
+    snapshot: { memory: { emotions: { meanValence: 0.1, trend: 'stable' } } },
+    language: 'en',
+  });
+  assert.equal(deduped.items[0].status, 'ok');
+  assert.equal(deduped.items[1].status, 'warn');
+
+  const partialReady = buildWellbeingQa({
+    workspaceDir: partialDir,
+    rhythm: { moodRecords: 5, notesActive: 1 },
+    snapshot: { memory: { emotions: { meanValence: 0.1, trend: 'stable' } } },
+    language: 'zh',
+  });
+  // overwrite distress note to ok so 3 ok + 1 unknown tests partial headline honesty
+  writeFileSync(join(partialDir, 'notes', 'en-note.md'), 'Today was calm.');
+  const partialOk = buildWellbeingQa({
+    workspaceDir: partialDir,
+    rhythm: { moodRecords: 5, notesActive: 1 },
+    snapshot: { memory: { emotions: { meanValence: 0.1, trend: 'stable' } } },
+    language: 'zh',
+  });
+  assert.equal(partialReady.items[1].status, 'warn');
+  assert.equal(partialOk.items[3].status, 'unknown');
+  assert.match(partialOk.headline, /另有 1 项样本不足/);
+
+  const relaxDir = makeWorkspace(t);
+  writeFileSync(join(relaxDir, 'CONSTITUTION.md'), '不要再给自己钻牛角尖的假规矩。\n不要强迫自己端着。');
+  mkdirSync(join(relaxDir, 'handoffs'), { recursive: true });
+  writeFileSync(join(relaxDir, 'handoffs', '2026-12-07.md'), '交接一切顺利。');
+  const relaxQa = buildWellbeingQa({ workspaceDir: relaxDir, language: 'zh' });
+  assert.equal(relaxQa.items[0].status, 'ok');
+  assert.equal(relaxQa.items[1].status, 'ok');
+});
 
 function makeWorkspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'coo-mental-'));
@@ -98,7 +213,7 @@ test('runMentalDeepScan enforces consent, tolerates builtin inspect shape, redac
         inputTokens: 420,
         outputTokens: 110,
         costCny: 0,
-        text: '<think>reasoning...</think>\n```json\n{"moodLevel":"attention","headline":"有点小顾虑 sk-leak-12345678","summary":"联系 me@example.com 总体平稳","quotes":[{"source":"PARTNER.md","excerpt":"怕被换掉 13812345678","note":"需多哄哄"}],"conflicts":[{"title":"规则张力","detail":"一条要求克制一条要求活跃"}],"careTips":["告诉她不会被换掉"]}\n```',
+        text: '<think>reasoning...</think>\n```json\n{"moodLevel":"attention","headline":"有点小顾虑 sk-leak-12345678","summary":"联系 me@example.com 总体平稳","quotes":[{"source":"PARTNER.md","excerpt":"怕被换掉 13812345678","note":"需多哄哄"},{"source":"runtime-prompts/CONSTITUTION","excerpt":"不许跳跃","note":"系统规则误放入摘录"}],"conflicts":[{"title":"规则张力","detail":"一条要求克制一条要求活跃"}],"careTips":["多陪陪对方不会被换掉"]}\n```',
       };
     },
   };
@@ -112,6 +227,7 @@ test('runMentalDeepScan enforces consent, tolerates builtin inspect shape, redac
   assert.equal(scanRes.ok, true);
   assert.equal(scanRes.result.moodLevel, 'attention');
   assert.doesNotMatch(JSON.stringify(scanRes.result), /sk-leak-12345678|me@example\.com|13812345678/);
+  assert.equal(scanRes.result.quotes.length, 1);
   assert.match(scanRes.result.quotes[0].excerpt, /怕被换掉 \[已脱敏\]/);
 
   // Ensure mental deep scan never persisted private excerpts to self-checkup state files
@@ -166,22 +282,57 @@ test('collectMentalOverview & buildMentalPack integrate live runtime prompts wit
     prompts: [
       { key: 'constitution', title: 'CONSTITUTION', origin: 'core', content: 'Core rule sk-secret-1234567890' },
       { key: 'partner', title: 'PARTNER', origin: 'core', content: 'Partner memory notes' },
+      { key: 'worlds.paint.envPrompt', title: 'Paint', origin: 'world', content: 'Short template' },
     ],
     worlds: [
-      { id: 'paint', label: 'Paint', envPrompt: 'Paint world prompt' },
+      { id: 'paint', label: 'Paint', envPrompt: 'Paint world runtime env prompt much longer than template '.repeat(20) },
     ],
   };
-  const ov = collectMentalOverview({ workspaceDir: ws, snapshot: {}, inventory: null, executor: null, runtimePrompts, language: 'zh' });
+  const ov = collectMentalOverview({ workspaceDir: ws, snapshot: {}, inventory: null, executor: null, runtimePrompts, contextWindow: 256000, language: 'zh' });
   assert.equal(ov.runtimeStats.available, true);
   assert.equal(ov.runtimeStats.blockCount, 3);
-  assert.equal(ov.runtimeStats.segments.length, 4);
+  assert.ok(ov.runtimeStats.segments.length >= 2);
+  assert.ok(ov.runtimeStats.topBlocks.length === 3);
+  assert.equal(ov.runtimeStats.topBlocks[0].title, 'Paint');
+  assert.equal(ov.runtimeStats.level, 'light');
+  assert.equal(ov.runtimeStats.contextWindow, 256000);
+  assert.ok(ov.runtimeStats.windowPct < 10);
+  assert.ok(ov.runtimeStats.sourceDiffPct >= 10);
+  assert.match(ov.runtimeStats.sourceDiffNote, /\/api\/worlds/);
   assert.equal(ov.files[0].id, 'runtime-prompts');
   assert.equal(ov.files[0].exists, true);
+
+  const multiWorld = collectRuntimePromptStats({
+    prompts: [
+      { key: 'orientation', title: 'ORIENTATION', scope: 'persona', content: 'Core framing text' },
+      { key: 'constitution', title: 'CONSTITUTION', scope: 'persona', content: 'Persona guidelines text' },
+    ],
+    worlds: [
+      { id: 'desktop-pet', label: '桌宠', envPrompt: '宠物状态与养成交互'.repeat(60) },
+      { id: 'socialmedia', label: '小鲸鱼爱冲浪', envPrompt: '冲浪互动提示'.repeat(50) },
+      { id: 'ego', label: 'Ego 浏览器', envPrompt: '网页搜索工具'.repeat(30) },
+    ],
+  }, 'zh', { items: [{ key: 'partner', estTokens: 500 }] }, 256000);
+  assert.equal(multiWorld.segments.length, 5);
+  assert.deepEqual(multiWorld.segments.map((s) => s.key), ['system', 'persona', 'worldLife', 'worldSocial', 'worldTools']);
+  assert.equal(multiWorld.localExtraTokens, 500);
+  assert.equal(multiWorld.topBlocks[0].title, '桌宠');
 
   const pack = buildMentalPack({ workspaceDir: ws, selectedIds: ['runtime-prompts', 'partner'], runtimePrompts, language: 'zh' });
   assert.equal(pack.ok, true);
   assert.match(pack.packText, /## runtime-prompts\/CONSTITUTION/);
   assert.doesNotMatch(pack.packText, /sk-secret-1234567890/);
+
+  writeFileSync(join(ws, 'CONSTITUTION.md'), 'Core rule sk-secret-1234567890');
+  const dedupPack = buildMentalPack({ workspaceDir: ws, selectedIds: ['runtime-prompts', 'constitution'], runtimePrompts, language: 'zh' });
+  assert.equal(dedupPack.ok, true);
+  assert.deepEqual(dedupPack.dedupedIds, [{ id: 'constitution', sameOriginOf: 'runtime-prompts/CONSTITUTION' }]);
+  assert.doesNotMatch(dedupPack.packText, /## constitution\n/);
+  assert.match(dedupPack.packText, /已自动去重省略/);
+
+  const reverseDedup = buildMentalPack({ workspaceDir: ws, selectedIds: ['constitution', 'runtime-prompts'], runtimePrompts, language: 'zh' });
+  assert.equal(reverseDedup.ok, true);
+  assert.deepEqual(reverseDedup.dedupedIds, [{ id: 'runtime-prompts/CONSTITUTION', sameOriginOf: 'constitution' }]);
 });
 
 test('runMentalDeepScan recovers from unescaped double quotes inside JSON string values and reuses runId', async (t) => {
@@ -238,4 +389,15 @@ test('passive-diagnostics reports prefixWeight and accurate toolHealth states', 
   writeFileSync(join(dir, 'runs', 'run-1', 'toolcalls.jsonl'), toolLines + '\n');
   const r1 = collectPassiveDiagnostics({ dataDir: dir, snapshot: {}, contextWindow: 128000, workspaceDir: ws, now });
   assert.equal(r1.toolHealth.status, 'high-failure-rate');
+});
+
+test('collectMentalOverview reads snapshot.memory.emotions.count from summarizeSeries', () => {
+  const overview = collectMentalOverview({
+    workspaceDir: '',
+    snapshot: { memory: { emotions: { count: 42 }, decisions: { total: 55 } } },
+    language: 'zh',
+  });
+  assert.equal(overview.rhythm.state, 'ready');
+  assert.equal(overview.rhythm.moodRecords, 42);
+  assert.equal(overview.rhythm.decisionRecords, 55);
 });

@@ -19,11 +19,11 @@ export const DIM_TITLES = {
 
 export const DIM_FORMULAS = {
   en: {
-    stability: 'Fail rate ≤2% scores a raw 100; 2→10% drops to 80; 10→30% drops to 60; above 30% keeps dropping but floors at 30. The raw score is then mapped through the deficit curve (100→100, 80→88, 60→70). Aborted calls count as half a failure.',
+    stability: 'Fail rate ≤2% scores a raw 100; 2→10% drops to 80; 10→30% drops to 60; above 30% keeps dropping but floors at 30. The raw score is then mapped through the deficit curve (100→100, 80→88, 60→70). Aborted calls are excluded from samples, failure rates, daily data and Apdex.',
     latency: 'p95 of successful calls only: ≤8s raw 100; 8→25s down to 78; 25→60s down to 58; above 60s keeps dropping but floors at 30, then mapped through the deficit curve.',
-    cache: 'Weighted hit rate = cached input / total input. ≥85% raw 100, 60→85% down to 68. Each prefix change per 1000 records costs 1.6 points, capped at 18. Raw score then goes through the deficit curve.',
+    cache: 'Weighted hit rate = cached input / total input. ≥85% raw 100, 60→85% down to 68. Prefix changes are observational only and carry no extra penalty; extensions refreshing the prefix can normally reduce cache hits. Raw score then goes through the deficit curve.',
     context: 'Five checks in three bands (met 1 / marginal 0.6 / off 0): maxTokens ≤ 90% of the window; softRatio in 0.70–0.92; keepRatio in 0.15–0.40; hard ≥ soft×1.5 and ≤60; firstTurn does not conflict with keepRatio. Missing values are dropped from the denominator.',
-    handoff: 'Four checks in three bands: gap CV ≤0.5; every file ≥200 bytes; no two adjacent files identical; gaps not shorter than 10 minutes. A few outliers count as marginal, not failed.',
+    handoff: 'Checks cover file size ≥200 bytes, adjacent duplicates and gaps shorter than 10 minutes. Gap CV reflects daily rhythm without a penalty. Short gaps are marginal unless two consecutive gaps are under 3 minutes or more than 35% of gaps are under 10 minutes.',
     memory: 'Five checks in three bands: retrieval hit rate ≥40%; average retrieval ≤300ms; invalid entries ≤5%; retrieve log ≤3× the entry file; stale entries ≤60%. Slightly off counts as marginal.',
   },
 };

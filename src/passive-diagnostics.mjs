@@ -142,21 +142,36 @@ export function buildContextReport(records, snapshot, { contextWindow = null, si
   // Input usage includes request overhead and is not a live context gauge or an effective input limit.
   const primary = records.filter((r) => r.role === 'main' && r.purpose !== 'diagnostic' && !r.world);
   const inputs = primary.filter((r) => r.input !== null).map((r) => r.input);
+  const estimatedMedianInput = median(inputs), p90Input = percentile(inputs, .9);
+  const scaleMax = Math.max(configured || 0, window || 0, inputs.length ? Math.max(...inputs) : 0) || null;
+  const medianToConfigured = configured > 0 && estimatedMedianInput !== null ? estimatedMedianInput / configured : null;
+  const p90ToConfigured = configured > 0 && p90Input !== null ? p90Input / configured : null;
+  const medianToWindow = window > 0 && estimatedMedianInput !== null ? estimatedMedianInput / window : null;
+  const p90ToWindow = window > 0 && p90Input !== null ? p90Input / window : null;
   const handoffs = snapshot?.handoffs;
   const files = Array.isArray(handoffs?.files) ? handoffs.files.filter((f) => f.timeSource && f.timeSource !== 'mtime' && Number.isFinite(f.ts) && f.ts >= since && f.ts <= until) : [];
   const runs = new Set(primary.map((r) => r.run).filter(Boolean)).size;
   const incompatible = configured > 0 && window > 0 && configured > window;
   const headline = incompatible ? '配置的上下文目标超过当前模型标称窗口，建议先核对配置与提供方限制。'
-    : inputs.length ? '已有请求输入和交接记录，可观察运行负担；这些数据不能证明是否忘事或注意力下降。'
+    : inputs.length
+      ? (files.length > 0
+        ? '已有请求输入和交接记录，可观察运行负担；这些数据不能证明是否忘事或注意力下降。'
+        : '已有请求输入记录（暂未读到可核验的带日期交接笔记），可观察运行负担；这些数据不能证明是否忘事或注意力下降。')
       : '缺少主会话输入计量，暂不能判断上下文在日常使用中是否够用。';
+  const reference = medianToConfigured !== null
+    ? `平时中位约占目标 ${(medianToConfigured * 100).toFixed(1)}%、P90 达 ${(p90ToConfigured * 100).toFixed(1)}%。`
+    : medianToWindow !== null ? `平时中位约占当前模型标称窗口 ${(medianToWindow * 100).toFixed(1)}%、P90 达 ${(p90ToWindow * 100).toFixed(1)}%。` : '';
   return { configured, modelWindow: window, softRatio, keepRatio, softTarget: configured && softRatio !== null ? Math.round(configured * softRatio) : null,
-    estimatedMedianInput: median(inputs), p90Input: percentile(inputs, .9), maxObservedInput: inputs.length ? Math.max(...inputs) : null, inputSamples: inputs.length,
+    estimatedMedianInput, p90Input, maxObservedInput: inputs.length ? Math.max(...inputs) : null, inputSamples: inputs.length,
+    scaleMax, medianToConfigured, p90ToConfigured, medianToWindow, p90ToWindow,
     currentOccupancy: null, effectiveInputLimit: null, samplesNearTarget: configured > 0 ? inputs.filter((x) => x >= configured * .85).length : null,
     handoffs: files.length, handoffSource: handoffs?.ok ? 'ready' : 'unavailable', handoffLimited: files.length >= 30,
     activeRuns: runs, handoffsPer100Runs: null,
-    summary: headline, source: '主会话请求输入计量 + 有日期的交接笔记（最多 30 份） + 配置目标',
-    limitations: ['请求输入并非实时上下文占用，含系统提示、工具、记忆和历史，当前无法拆分。', '没有可关联的完整交接事件与轮次，不能将笔记数除以运行次数冒充交接率；前后 Token、触发原因与交接开销尚不可核验。', '当前模型窗口是本次宿主信息；历史输入可能来自其它模型或旧配置，不据此计算统一占用百分比。', '上下文短不等于必然忘事，长不等于必然降智。长度、任务、记忆召回和模型利用需主动检测及真实日常证据。'],
-    advice: incompatible ? '先核对上下文目标、模型窗口与输出预留；页面不自动修改设置。' : '先看输入高位与交接是否伴随实际任务中断；没有任务失败证据时，不建议仅凭 128K／256K 数字调大或调小。' };
+    summary: `${headline}${reference}历史样本参考，不代表单一模型实时占用。`, source: '主会话请求输入计量 + 有日期的交接笔记（最多 30 份） + 配置目标',
+    limitations: ['请求输入并非实时上下文占用，含系统提示、工具、记忆和历史，当前无法拆分。', '没有可关联的完整交接事件与轮次，不能将笔记数除以运行次数冒充交接率；前后 Token、触发原因与交接开销尚不可核验。', '当前模型窗口是本次宿主信息；历史输入可能来自不同模型或旧配置，比值仅为历史样本参考，不代表单一模型实时占用。', '上下文短不等于必然忘事，长不等于必然降智。长度、任务、记忆召回和模型利用需主动检测及真实日常证据。'],
+    advice: incompatible
+      ? '先核对上下文目标、模型窗口与输出预留；页面不自动修改设置。'
+      : '先看输入高位与交接是否伴随实际任务中断；没有任务失败证据时，不建议仅凭预设上下文上限数字盲目调大或调小。' };
 }
 
 export function buildMemoryReport(snapshot, { inventory = null, activity = null } = {}) {
@@ -196,7 +211,8 @@ export function buildMemoryReport(snapshot, { inventory = null, activity = null 
   const compatible = m?.ok && (m.entries || m.retrieve);
   const telemetry = compatible ? { name: '记忆检索日志统计', sourceVerified: false, count: m.entries?.total ?? null,
     retrievals: m.retrieve?.total ?? null, hitRate: m.retrieve?.hitRate ?? null, injectedRate: m.retrieve?.injectedRate ?? null, avgMs: m.retrieve?.avgMs ?? null,
-    detail: '来自本机记忆日志（至少 14 天窗口），展示记忆条目数、检索次数、命中率与平均耗时。' } : null;
+    triggers: m.retrieve?.triggers ?? null, entriesRecent: m.entries?.recent ?? null,
+    detail: '来自本机记忆日志（至少 14 天窗口），展示记忆条目数、检索次数、命中率与平均耗时，支持区分主动检索、私聊注入与群聊背景扫描。' } : null;
   const enabledMem = memExtensions.filter((item) => item.enabled === true);
   const enabledMemCount = enabledMem.length;
   const enabledNames = enabledMem.map((item) => label(item.label, label(item.name, item.id)));

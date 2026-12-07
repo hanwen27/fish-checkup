@@ -134,6 +134,11 @@ function composeSentence({ zh, levelKey, stateWord, worst, scored, unknown }) {
   const falling = Number.isFinite(worst.delta) && worst.delta <= -8;
   if (falling) {
     const abs = Math.round(Math.abs(worst.delta));
+    if (levelKey === 'solid' || levelKey === 'good') {
+      return zh
+        ? `整体还稳，唯独${name}近几天降了 ${abs} 分，值得先看一眼。`
+        : `Overall steady, though ${name} dipped ${abs} points recently—worth a look.`;
+    }
     return zh
       ? `${name}在往下掉，比之前低了 ${abs} 分${worstNote(worst, zh)}`
       : `${name} is sliding — ${abs} points below where it was${worstNote(worst, false)}`;

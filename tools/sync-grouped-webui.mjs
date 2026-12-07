@@ -5,10 +5,10 @@ let ui = readFileSync(file, 'utf8');
 const start = '/* GROUPED_UI_START */', end = '/* GROUPED_UI_END */';
 if (ui.includes(start)) ui = ui.slice(0, ui.indexOf(start)) + ui.slice(ui.indexOf(end) + end.length);
 const marker = '\nexport default {';
-const source = readFileSync(new URL('src/grouped-webui.mjs', root), 'utf8').replace('export function', 'function');
+const source = readFileSync(new URL('src/grouped-webui.mjs', root), 'utf8').replaceAll('export function ', 'function ');
 const definition = `
 const groupedViews = {
-  hardware: makePanel(renderHardware), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
+  hardware: enhanceHardwarePanel(makePanel(renderHardware)), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
   'deep-checkup': makeDeepCheckupPanel(), tokens: makePassivePanel('tokens'),
   'memory-coverage': makePassivePanel('memory'), 'context-fit': makePassivePanel('context')
 };

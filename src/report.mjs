@@ -26,9 +26,10 @@ export function buildReport(snapshot, {
   live = null,
   creativeResult = null,
   now = new Date(),
+  dynamicExtensions = [],
 } = {}) {
   const lang = pick(language);
-  const hardware = runHardware(snapshot, { contextWindow });
+  const hardware = runHardware(snapshot, { contextWindow, dynamicExtensions });
   const behavior = runBehavior(snapshot);
   const axes = localizeDimensions(hardware.dimensions, lang).map((dimension) => ({
     ...dimension, ...dimensionGuide(dimension, lang),
@@ -95,8 +96,6 @@ export function buildReport(snapshot, {
     'asks-back': 'mischief-peek',
     'early-bird': 'gentle-lantern',
     'warm-wall': 'gentle-lantern',
-    'steady-handoff': 'protective-shield',
-    'rock-stable': 'protective-shield',
     'many-tags': 'geek-blueprint',
     'sharp-hit': 'geek-blueprint',
     'big-memory': 'geek-blueprint',

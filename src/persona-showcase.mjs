@@ -163,16 +163,16 @@ function enhancePersonaShowcase(root, report, ctx) {
       }
     }
 
-    // 4. 奇遇小测默认展开，样式保持克制沉稳
+    // 4. 奇遇小测已完成时默认折叠收纳，减少底部冗长；未测时展开引导
     const quizEl = findClass(root, 'sc-profile-quiz');
     if (quizEl && zh) {
-      quizEl.open = true;
+      quizEl.open = !p.taken;
       quizEl.classList.add('sc-showcase-quiz');
       const sum = kids(quizEl)[0];
       if (sum && sum.tagName === 'SUMMARY') {
         sum.textContent = p.taken
-          ? '奇遇小测（已完成测评 · 可随时复测或补充小问答）'
-          : '奇遇小测 · 让她亲自作答情境题，完善心理侧写';
+          ? '奇遇小测（已完成 · 展开查看或复测）'
+          : '奇遇小测 · 让 Coo 亲自作答情境题，完善心理侧写';
       }
     }
   } catch { /* non-fatal visual enhancement */ }

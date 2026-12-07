@@ -1,20 +1,20 @@
 const LANG = {
   zh: {
     missing: '这次记录还不够，先留待观察。',
-    stability: ['大多数调用都能顺利完成。', '有些调用中途没走完，她可能得再试一次。', '先看失败集中在哪个时段或模型。', '失败变多时，先记下时段再翻运行记录。', '等攒够调用记录，再回来看成功与失败的情况。'],
-    latency: ['多数时候能比较快等到她回话。', '有些请求等得明显更久。', '先看慢请求是否集中在同一个模型或时段。', '如果又出现等很久的情况，可以先看慢请求的时间。', '等积累更多带时长的请求，再判断她回话快不快。'],
-    cache: ['重复内容有一部分能直接复用。', '这次复用重复内容的表现还有余地。', '先检查开头的固定提示词是否经常变动。', '固定提示词保持稳定，后面更容易复用。', '先确认模型有没有记录用量和缓存数据。'],
+    stability: ['大多数调用都能顺利完成。', '有些调用中途没走完，可能需要重连或再试。', '先看报错集中在哪个时段或模型（主动打断不计入报错）。', '真实报错变多时，先记下时段再翻运行记录。', '等攒够有效调用记录，再回来看成功与报错情况。'],
+    latency: ['多数时候能比较快等到回话。', '有些请求等得明显更久。', '先看慢请求是否集中在同一个模型或时段。', '如果又出现等很久的情况，可以先看慢请求的时间。', '等积累更多带时长的请求，再判断响应快不快。'],
+    cache: ['重复内容有一部分能直接复用。', '这次复用重复内容的表现还有余地（多扩展实时刷新前缀可能导致命中偏低，属正常现象）。', '先确认是否装了多个会实时刷新前缀的扩展；这通常不算配置出错。', '保持常驻提示词稳定，或按需精简实时注入前缀的扩展更容易省费。', '先确认模型有没有记录用量和缓存数据。'],
     context: ['这次能核对的长对话设置都在合理区间。', '长对话的设置里有值得核对的地方。', '先核对面板标出的设置，再结合实际截断情况判断。', '平时照常用，遇到反复断档再回来核对设置。', '先看看宿主有没有读到上下文和轮次配置。'],
-    handoff: ['这次抽查的交接记录整体比较平顺。', '交接记录里有几处值得复查。', '先看最近一份异常交接，核对下一段能不能接住前文。', '如果聊着聊着接不上了，先翻最近一份交接记录。', '有了几次可读的交接记录，才能判断这块。'],
+    handoff: ['这次抽查的交接记录整体比较平顺。', '交接记录里有连续密集或异常分段，值得复查。', '先看最近一份异常交接，核对下一段能不能接住前文；正常聊天起伏不用担心。', '交接节奏随聊天作息波动很正常，遇断档再翻最近一份交接记录即可。', '有了几次可读的交接记录，才能判断这块。'],
     memory: ['这次抽查到的基础记忆访问正常。', '部分基础记忆访问值得复查。', '先从基础记忆工作区的路径和读取权限查起。', '如果有记忆读不到，先检查基础工作区。', '先确认 Coo 基础记忆工作区能打开。'],
   },
   en: {
     missing: 'There are too few records to tell this time.',
-    stability: ['Most requests completed smoothly.', 'Some requests did not finish and may have needed a retry.', 'Check when failures happened and which model was in use.', 'If failures increase, check the times in the run log.', 'Collect more request records first.'],
+    stability: ['Most requests completed smoothly.', 'Some requests failed and may have needed a retry.', 'Check when failures happened and which model was in use (user aborts are excluded).', 'If real errors increase, check the times in the run log.', 'Collect more non-aborted request records first.'],
     latency: ['Replies usually did not take long.', 'Some requests took noticeably longer.', 'Check which model or time period had the slow requests.', 'If a reply takes a long time, check when slow requests occurred.', 'Wait for more requests with recorded durations.'],
-    cache: ['Some repeated content was reused.', 'There is room to reuse more repeated content.', 'Check whether the fixed prompt prefix changes frequently.', 'A stable fixed prompt helps content get reused.', 'Check whether the model reports usage and cache data.'],
+    cache: ['Some repeated content was reused.', 'Cache reuse is low (normal when live extensions refresh prompt prefixes).', 'Check whether multiple extensions inject live state into the prompt prefix; this is usually normal rather than misconfiguration.', 'Keeping the fixed prefix stable or trimming dynamic prefix injectors helps reduce cost.', 'Check whether the model reports usage and cache data.'],
     context: ['The long-conversation settings checked here look reasonable.', 'Some long-conversation settings deserve a look.', 'Review the flagged settings alongside any actual truncation.', 'If conversations repeatedly lose context, check these settings.', 'Check that the context and turn limits can be read.'],
-    handoff: ['The handoff records checked here looked steady.', 'Some handoff records deserve a closer look.', 'Check whether the next turn picked up after the latest unusual handoff.', 'If the thread is lost, look at the last handoff.', 'Wait for a few readable handoff records.'],
+    handoff: ['The handoff records checked here looked steady.', 'Some dense or unusual handoff bursts deserve a closer look.', 'Check whether the next turn picked up after the latest unusual burst; normal chat rhythm swings are fine.', 'Handoff gaps naturally vary with activity; look at the last handoff only if context breaks.', 'Wait for a few readable handoff records.'],
     memory: ['The base memory files checked here were accessible.', 'Some base memory access deserves a closer look.', 'Start with the base memory workspace path and read permissions.', 'If memory is hard to open, check the base workspace first.', 'Check that the Coo base memory workspace opens.'],
   },
 };

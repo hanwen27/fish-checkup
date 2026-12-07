@@ -7,6 +7,13 @@ export function makePassivePanel(view) {
     const formatTokenCompact = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? format(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
     const token = (n) => ({ text: formatTokenCompact(n), title: Number.isFinite(n) ? String(n) : null });
     const percent = (n) => Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : '未知';
+    // Sub-1% rates must not collapse into a fake "0.0%"; keep one meaningful decimal.
+    const rate = (n) => {
+      if (!Number.isFinite(n)) return '未知';
+      const p = n * 100;
+      if (p > 0 && p < 1) return `${p.toFixed(2).replace(/0$/, '')}%`;
+      return `${p.toFixed(1)}%`;
+    };
     const root = el('div', 'sc-deep-root sc-pass-root'); ctx.root.append(root);
     const head = el('header', 'sc-pass-head'); const lead = el('div'); lead.append(el('h2', '', titles[view]), el('p', '', '日常被动诊断 · 本地只读 · 不额外调用模型'));
     const actions = el('div', 'sc-pass-actions'); head.append(lead, actions); root.append(head);
@@ -68,7 +75,7 @@ export function makePassivePanel(view) {
       }).sort((x, y) => y.amount - x.amount);
       const totalPlugin = ranking.reduce((sum, r) => sum + r.amount, 0);
       const maxPlugin = Math.max(1, ...ranking.map((r) => r.amount));
-      const palette = ['#34d399', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185', '#2dd4bf', '#64748b'];
+      const palette = ['var(--sc-pass-series-1)', 'var(--sc-pass-series-2)', 'var(--sc-pass-series-3)', 'var(--sc-pass-series-4)', 'var(--sc-pass-series-5)', 'var(--sc-pass-series-6)', 'var(--sc-pass-series-7)'];
       const pluginBody = el('div', 'sc-pass-plugin-wrap');
       if (totalPlugin > 0) {
         const topN = ranking.slice(0, 6);
@@ -211,16 +218,169 @@ export function makePassivePanel(view) {
 
       if (m.telemetry) {
         const t = m.telemetry;
-        body.append(card(t.name, tiles(tile('条目样本', format(t.count)), tile('检索次数', format(t.retrievals)), tile('返回候选的比例', percent(t.hitRate)), tile('标注为已注入的比例', percent(t.injectedRate)), tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`)), t.detail));
+        const triggerTiles = [];
+        if (t.triggers) {
+          const tool = t.triggers.tool ?? {};
+          const auto = t.triggers.privateAuto ?? {};
+          triggerTiles.push(
+            tile('主动检索命中', Number.isFinite(tool.hits) || Number.isFinite(tool.total) ? `${format(tool.hits ?? 0)} / ${format(tool.total ?? 0)}` : '未知', `命中率 ${rate(tool.hitRate)}；命中不等于最终注入`),
+            tile('私聊/自动实注入', Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知', `自动触发 ${format(auto.total ?? 0)} 次 · 实注入率 ${rate(auto.injectedRate ?? (auto.total > 0 ? auto.injected / auto.total : null))}`),
+          );
+        }
+        body.append(card(t.name, tiles(
+          tile('条目样本', format(t.count)),
+          tile('检索次数', format(t.retrievals)),
+          tile('返回候选的比例', rate(t.hitRate)),
+          tile('标注为已注入的比例', rate(t.injectedRate)),
+          tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`),
+          ...triggerTiles,
+        ), t.detail));
       }
       body.append(details('观测口径与隐私说明', [...m.limitations, '若仅使用 Coo 原生工作区记忆且本地文件读写正常，无需额外安装第三方记忆插件。']));
     }
     function renderContext() {
-      const c = data.context; body.append(box(c.summary));
-      body.append(tiles(tile('上下文配置目标', format(c.configured), '不是每次请求都使用这么多'), tile('当前模型标称窗口', format(c.modelWindow), '不等于扣除输出后的有效输入上限'), tile('请求输入中位数', format(c.estimatedMedianInput), `${c.inputSamples} 个主会话计量样本`), tile('请求输入 P90', format(c.p90Input), '90% 样本不超过此位置附近的输入量'), tile('实时上下文占用', '尚不可测', 'World 未获得实时占用接口'), tile('有日期的交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数')));
-      body.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
-      body.append(card('该怎么调整', box(c.advice), '本页不自动修改配置。128K、256K 都需要结合实际任务和模型能力判断。'));
-      body.append(details('观测边界与下一步', c.limitations));
+      const c = data.context;
+      const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+      const configured = isNum(c.configured) && c.configured > 0 ? c.configured : null;
+      const window = isNum(c.modelWindow) && c.modelWindow > 0 ? c.modelWindow : null;
+      const medianInput = isNum(c.estimatedMedianInput) ? c.estimatedMedianInput : null;
+      const p90Input = isNum(c.p90Input) ? c.p90Input : null;
+      const hasSamples = (c.inputSamples ?? 0) > 0 && p90Input !== null;
+      const exceeds = configured !== null && window !== null && configured > window;
+      const targetRatio = configured !== null && window !== null ? configured / window : null;
+      const tightHeadroom = !exceeds && targetRatio !== null && targetRatio > 0.9;
+      const nearRatio = (c.inputSamples ?? 0) >= 5 && isNum(c.samplesNearTarget) ? c.samplesNearTarget / c.inputSamples : null;
+      const frequentNear = nearRatio !== null && nearRatio >= 0.15;
+      const p90Ratio = c.p90ToWindow ?? (window !== null && p90Input !== null ? p90Input / window : null);
+      const medianRatio = c.medianToWindow ?? (window !== null && medianInput !== null ? medianInput / window : null);
+      const pctText = (r) => isNum(r) ? `${Math.round(r * 100)}%` : '--';
+      const safeTarget = window !== null ? formatTokenCompact(Math.round(window * 0.9)) : null;
+
+      // ---- 1. Hero conclusion card -------------------------------------------------
+      let tone = 'ok', badge = '配置适配';
+      if (exceeds) { tone = 'bad'; badge = '配置超窗'; }
+      else if (tightHeadroom) { tone = 'warn'; badge = '输出余量偏紧'; }
+      else if (frequentNear) { tone = 'warn'; badge = '长对话常撞上限'; }
+      else if (!hasSamples) { tone = 'unknown'; badge = '样本不足'; }
+
+      let conclusion;
+      if (exceeds) {
+        conclusion = `不适配：配置目标 ${formatTokenCompact(configured)} 已超出模型窗口 ${formatTokenCompact(window)}，建议降到 ${safeTarget} 以内。`;
+      } else if (tightHeadroom) {
+        conclusion = hasSamples
+          ? `日常够用（中位 ${formatTokenCompact(medianInput)} · P90 ${formatTokenCompact(p90Input)}），但配置目标 ${formatTokenCompact(configured)} 只比模型窗口 ${formatTokenCompact(window)} 少不到 10%；建议调低至 ≤ ${safeTarget} 给输出留缓冲。`
+          : `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}（余量不足 10%），建议调低至 ≤ ${safeTarget} 给输出留缓冲。`;
+      } else if (!hasSamples) {
+        conclusion = '还没有主会话请求输入样本，暂时无法判断上下文在日常使用中是否够用。';
+      } else if (frequentNear) {
+        conclusion = `近 ${format(c.inputSamples)} 笔请求中有 ${Math.round(nearRatio * 100)}% 逼近配置上限 ${formatTokenCompact(configured)}，长对话若常断档可适当放宽或更早整理记忆。`;
+      } else if (isNum(medianRatio) && isNum(p90Ratio)) {
+        conclusion = `配置适配：平时中位 ${formatTokenCompact(medianInput)}（占窗 ${pctText(medianRatio)}），高位 P90 ${formatTokenCompact(p90Input)}（占窗 ${pctText(p90Ratio)}），与窗口及目标均留有余量。`;
+      } else {
+        conclusion = '已有请求输入样本，但缺少当前模型标称窗口，无法换算成窗口占比。';
+      }
+
+      const hero = el('section', `sc-ctx-hero sc-ctx-hero-${tone}`);
+      const heroTop = el('div', 'sc-ctx-hero-top');
+      const heroTitle = el('div', 'sc-ctx-hero-title');
+      heroTitle.append(el('span', `sc-pass-pill sc-pass-pill-${tone === 'unknown' ? 'muted' : tone}`, badge), el('h3', '', '上下文适配'));
+      const big = el('div', 'sc-ctx-hero-figure');
+      const showTargetFig = (exceeds || tightHeadroom) && isNum(targetRatio);
+      const figRatio = showTargetFig ? targetRatio : (p90Ratio ?? c.p90ToConfigured);
+      const figCaption = showTargetFig
+        ? '配置目标 / 模型窗口'
+        : isNum(p90Ratio)
+          ? '高位 P90 / 当前窗口'
+          : isNum(c.p90ToConfigured)
+            ? '高位 P90 / 配置目标'
+            : '当前窗口未知';
+      big.append(el('strong', '', pctText(figRatio)), el('small', '', figCaption));
+      heroTop.append(heroTitle, big);
+      const heroDesc = el('p', 'sc-ctx-hero-desc', conclusion);
+      const chips = el('div', 'sc-ctx-chips');
+      const chip = (label, value) => {
+        const node = el('span', 'sc-deep-chip');
+        node.append(el('span', 'sc-ctx-chip-label', label), el('b', '', value?.text ?? String(value)));
+        if (value?.title) node.title = value.title;
+        return node;
+      };
+      chips.append(
+        chip('样本数', `${format(c.inputSamples ?? 0)} 条`),
+        chip('配置目标', configured !== null ? token(configured) : '未知'),
+        chip('模型窗口', window !== null ? token(window) : '未知'),
+      );
+      hero.append(heroTop, heroDesc, chips);
+      body.append(hero);
+
+      // ---- 2. Horizontal water-level ruler ----------------------------------------
+      const rulerCard = el('section', 'sc-deep-card sc-ctx-ruler-card');
+      rulerCard.append(el('h3', '', '输入水位尺'));
+      const max = isNum(c.scaleMax) && c.scaleMax > 0 ? c.scaleMax : Math.max(configured ?? 0, window ?? 0, p90Input ?? 0, medianInput ?? 0);
+      if (!hasSamples || !max) {
+        rulerCard.append(el('p', 'sc-pass-muted', '缺少主会话请求输入样本，不绘制推测比例。配置目标与模型窗口仍在上方如实列出。'));
+      } else {
+        const ruler = el('div', 'sc-ctx-ruler');
+        const track = el('div', 'sc-ctx-ruler-track');
+        const pos = (v) => Math.max(0, Math.min(100, (v / max) * 100));
+        if (medianInput !== null && medianInput > 0) {
+          const low = el('div', 'sc-ctx-ruler-seg sc-ctx-ruler-seg-ok');
+          low.style.width = `${pos(medianInput)}%`;
+          track.append(low);
+        }
+        if (p90Input !== null && p90Input > (medianInput ?? 0)) {
+          const mid = el('div', 'sc-ctx-ruler-seg sc-ctx-ruler-seg-warn');
+          mid.style.left = `${pos(medianInput ?? 0)}%`;
+          mid.style.width = `${Math.max(0, pos(p90Input) - pos(medianInput ?? 0))}%`;
+          track.append(mid);
+        }
+        ruler.append(track);
+        if (configured !== null) {
+          const tPos = pos(configured);
+          const target = el('div', 'sc-ctx-ruler-target');
+          target.style.left = `${tPos}%`;
+          const tLbl = el('span', `sc-ctx-ruler-target-label${tPos > 82 ? ' sc-ctx-ruler-target-label-end' : tPos < 18 ? ' sc-ctx-ruler-target-label-start' : ''}`, '配置目标');
+          target.append(tLbl);
+          ruler.append(target);
+        }
+        if (window !== null) {
+          const win = el('div', 'sc-ctx-ruler-window');
+          win.style.left = `${pos(window)}%`;
+          ruler.append(win);
+        }
+        const legend = el('div', 'sc-ctx-legend');
+        const legendItem = (cls, label, value) => {
+          const node = el('div', 'sc-ctx-legend-item');
+          node.append(el('i', `sc-ctx-swatch ${cls}`), el('span', 'sc-ctx-legend-name', label), el('b', '', value));
+          return node;
+        };
+        legend.append(
+          legendItem('sc-ctx-swatch-ok', '中位 P50', medianInput !== null ? formatTokenCompact(medianInput) : '未知'),
+          legendItem('sc-ctx-swatch-warn', '高位 P90', p90Input !== null ? formatTokenCompact(p90Input) : '未知'),
+          legendItem('sc-ctx-swatch-target', '配置目标', configured !== null ? formatTokenCompact(configured) : '未知'),
+          legendItem('sc-ctx-swatch-window', '模型窗口', window !== null ? formatTokenCompact(window) : '未知'),
+        );
+        ruler.append(legend);
+        rulerCard.append(ruler);
+        rulerCard.append(el('p', 'sc-pass-muted', `全宽代表 ${formatTokenCompact(max)}；蓝段为 0 → 中位 P50，黄段为 P50 → 高位 P90，虚线为配置目标，实线为模型窗口。历史样本参考，不代表单一模型实时占用。`));
+      }
+      body.append(rulerCard);
+
+      // ---- 3. Three focused KPIs ---------------------------------------------------
+      body.append(tiles(
+        tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多'),
+        tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`),
+        tile('近期交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数'),
+      ));
+
+      // ---- 4. Everything else collapsed, nothing dropped --------------------------
+      const drawer = el('details', 'sc-deep-card sc-ctx-drawer');
+      drawer.append(el('summary', '', '查看策略参数、极限观测与口径说明'));
+      const drawerBody = el('div', 'sc-ctx-drawer-body');
+      drawerBody.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
+      drawerBody.append(card('该怎么调整', box(tightHeadroom ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
+      drawerBody.append(details('观测边界与下一步', [c.summary, ...(c.limitations ?? [])].filter(Boolean)));
+      drawer.append(drawerBody);
+      body.append(drawer);
     }
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }

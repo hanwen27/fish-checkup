@@ -264,11 +264,17 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
     const acc = {
       total: 0, invalid: 0, stale: 0, recent: 0,
       tags: new Map(), valenceNonZero: 0, valenceCount: 0,
+      systemAutoCount: 0, conversationalCount: 0, conversationalTags: new Map(),
+      conversationalValenceCount: 0, conversationalValenceNonZero: 0, explicitEmotionCount: 0,
       weightSum: 0, weightCount: 0, profileCount: 0, profileRecalled: 0, days: new Set(),
     };
     try {
       const { rows } = parseJsonLines(readTailLines(join(dir, 'entries.jsonl'), MEMORY_MAX_LINES).lines);
       for (const e of rows) {
+        const isSystemAuto = isSystemEntrySource(e?.src);
+        if (isSystemAuto) acc.systemAutoCount += 1;
+        else acc.conversationalCount += 1;
+        if (!isSystemAuto && entryValence({ emotion: e?.emotion }) !== null) acc.explicitEmotionCount += 1;
         acc.total += 1;
         if (e?.invalid === true) acc.invalid += 1;
         const at = Date.parse(e?.t ?? e?.at ?? '');
@@ -278,7 +284,7 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
             acc.profileCount += 1;
             const { day } = clock(new Date(at));
             acc.days.add(day);
-            if (!e?.hidden && !e?.dupOf) observeFishTopics(newTopics, e.text, day);
+            if (!isSystemAuto && !e?.hidden && !e?.dupOf) observeFishTopics(newTopics, e.text, day);
           }
         }
         const lastHit = Date.parse(e?.lastHitAt ?? '');
@@ -286,16 +292,21 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
         if (at < since && lastHit >= since && lastHit <= now.getTime()
           && e?.hits > 0 && !e?.invalid && !e?.hidden) {
           acc.profileRecalled += 1;
-          if (!e?.dupOf) observeFishTopics(recalledTopics, e.text, clock(new Date(lastHit)).day);
+          if (!isSystemAuto && !e?.dupOf) observeFishTopics(recalledTopics, e.text, clock(new Date(lastHit)).day);
         }
         for (const tag of Array.isArray(e?.tags) ? e.tags : []) {
           const k = String(tag);
           acc.tags.set(k, (acc.tags.get(k) ?? 0) + 1);
+          if (!isSystemAuto) acc.conversationalTags.set(k, (acc.conversationalTags.get(k) ?? 0) + 1);
         }
         const valence = entryValence(e);
         if (valence !== null) {
           acc.valenceCount += 1;
           if (valence !== 0) acc.valenceNonZero += 1;
+          if (!isSystemAuto) {
+            acc.conversationalValenceCount += 1;
+            if (valence !== 0) acc.conversationalValenceNonZero += 1;
+          }
         }
         if (typeof e?.weight === 'number') {
           acc.weightCount += 1;
@@ -306,6 +317,15 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
       out.problems.push(`entries: ${err?.message ?? err}`);
     }
     out.entries = {
+      systemAutoCount: acc.systemAutoCount,
+      conversationalCount: acc.conversationalCount,
+      conversationalTagCount: acc.conversationalTags.size,
+      conversationalTagDiversity: acc.conversationalTags.size > 0
+        ? acc.conversationalTags.size / [...acc.conversationalTags.values()].reduce((sum, count) => sum + count, 0) : null,
+      conversationalValenceCount: acc.conversationalValenceCount,
+      conversationalValenceNonZeroRatio: acc.conversationalValenceCount > 0
+        ? acc.conversationalValenceNonZero / acc.conversationalValenceCount : null,
+      explicitEmotionCount: acc.explicitEmotionCount,
       total: acc.total,
       invalid: acc.invalid,
       stale: acc.stale,
@@ -331,11 +351,17 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
   if (retrStat) {
     out.sizes.retrieve = retrStat.size;
     const acc = { total: 0, hit: 0, injected: 0, msSum: 0, msCount: 0, queryLenSum: 0, pushes: 0 };
+    const triggers = Object.fromEntries(['tool', 'privateAuto', 'groupAuto'].map((name) => [name, { total: 0, hits: 0, injected: 0, hitRate: null }]));
     try {
       const { rows } = parseJsonLines(readTailLines(join(dir, 'retrieve.jsonl'), MEMORY_MAX_LINES).lines);
       for (const r of rows) {
         const at = Date.parse(r?.at ?? '');
         if (!Number.isFinite(at) || at < since || at > now.getTime()) continue;
+        const trigger = r?.trigger === 'tool' ? triggers.tool
+          : typeof r?.chat === 'string' && r.chat.startsWith('group:') ? triggers.groupAuto : triggers.privateAuto;
+        trigger.total += 1;
+        if (Array.isArray(r?.hits) && r.hits.length > 0) trigger.hits += 1;
+        if (r?.injected === true) trigger.injected += 1;
         acc.total += 1;
         if (Array.isArray(r?.hits) && r.hits.length > 0) acc.hit += 1;
         if (r?.injected === true) acc.injected += 1;
@@ -346,12 +372,14 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
     } catch (err) {
       out.problems.push(`retrieve: ${err?.message ?? err}`);
     }
+    for (const trigger of Object.values(triggers)) trigger.hitRate = trigger.total > 0 ? trigger.hits / trigger.total : null;
     out.retrieve = {
       total: acc.total,
       hitRate: acc.total > 0 ? acc.hit / acc.total : null,
       injectedRate: acc.total > 0 ? acc.injected / acc.total : null,
       avgMs: acc.msCount > 0 ? acc.msSum / acc.msCount : null,
       avgQueryLen: acc.total > 0 ? acc.queryLenSum / acc.total : null,
+      triggers,
     };
   }
 
@@ -451,6 +479,12 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
     out.reason = 'no-recognised-files';
   }
   return out;
+}
+
+function isSystemEntrySource(src) {
+  return [src?.chat, src?.file, typeof src === 'string' ? src : null].some((value) => typeof value === 'string'
+    && (/^(时间线|交接前|牌局账|桌宠|系统|timeline|handoff|system|auto)(?:-local)?$/i.test(value)
+      || /(?:^|[\\/])(时间线|交接前|牌局账|桌宠)(?:-local)?(?:\.md)?$/i.test(value)));
 }
 
 function entryValence(entry) {

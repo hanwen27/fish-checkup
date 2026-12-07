@@ -14,7 +14,7 @@ export const DEEP_DISCLOSURE = [
   '数据发送与隐私：合成测试材料与执行器声明的完整提示内容会发送给所选模型服务方；本版不读取真实对话或用户记忆。请先核对下方发送范围。服务方如何处理和保留数据，以其自身规则为准，本插件不作不留存承诺。',
   'Token 与运行占用：启动后会真实消耗所选模型的 Token 与账号额度，失败或停止的请求也可能有消耗。预检显示的是预留上限，耗时是估计；未回报用量不会记为零。运行中请勿切换模型或配置。',
   '隔离与副作用边界：仅在执行器已声明且能强制执行独立测试、禁止执行工具及写入记忆、用量上限与停止能力时才允许启动；能力缺失则禁用。工具题只发送沙盒工具声明并记录判分，不执行调用，不自动重试，不测试真实交接。',
-  '记忆检测对象：本版未检测 COO 原生记忆，也未识别或检测任何第三方记忆插件；未读取安装与启用清单，不能据此判断用户是否安装了插件。会话内事实更新仅为模型合成消息测试，不代表记忆系统的录入、召回或跨会话保存。',
+  '记忆检测对象：若本机宿主接口可用，仅只读读取 /api/extensions 的名称、版本与启用状态用于展示已安装扩展清单，不调用任何插件记忆接口、不读写记忆正文；会话内事实更新仅为隔离合成消息测试（不含真实系统前缀），不代表记忆系统的录入、召回或跨会话保存。',
   '停止与异常：停止只阻止后续请求，已发送的请求可能继续完成并消耗 Token；关闭页面不会停止任务。达到运行保护上限、用量缺失或配置变化时停止后续请求；仍有未回报用量时禁止开始下一轮。',
   '结果用途与记录：结论只描述本次模型、配置和少量合成样本，不保证日常使用表现，不直接推荐修改上下文或记忆插件。字符档不是 Token 窗口。仅在本插件数据目录保留最近一轮题号、判定与运行计量，不保存原始提示、回答或真实用户内容；导出文件请自行妥善保管。',
 ];
@@ -23,7 +23,12 @@ export const DEEP_DISCLOSURE = [
 export function deepMemoryScope(inventory = null) {
   const rows = Array.isArray(inventory?.rows) ? inventory.rows : [];
   const hasInventory = inventory?.status === 'ready' && rows.length > 0;
-  const memRows = rows.filter((r) => /memory|brain|fishtools|fishbrain|continuity|记忆|鱼脑/i.test(`${r.id ?? ''} ${r.name ?? ''} ${r.label ?? ''} ${r.description ?? ''}`));
+  const memRows = rows.filter((r) => {
+    const id = String(r?.id ?? '');
+    const pkg = String(r?.name ?? '');
+    if (id === 'self-checkup' || pkg === 'cortico-world-self-checkup') return false;
+    return /memory|brain|fishtools|fishbrain|continuity|记忆|鱼脑/i.test(`${id} ${pkg} ${r?.label ?? ''} ${r?.description ?? ''}`);
+  });
   const thirdPartyTarget = hasInventory
     ? {
       id: 'third-party',
@@ -50,7 +55,7 @@ export function deepMemoryScope(inventory = null) {
       thirdPartyTarget,
     ],
     explanation: hasInventory
-      ? `已通过本机清单识别 ${rows.length} 个扩展（记忆相关 ${memRows.length} 个）。本轮深度体检仅测试隔离上下文与指令保持，不污染真实记忆。`
+      ? `已通过本机清单识别 ${rows.length} 个扩展（记忆相关 ${memRows.length} 个）。本轮深度体检仅测试隔离的合成行为题（不含真实系统前缀），不读写持久记忆。`
       : '已检测记忆系统：0 个。会话内事实更新仅检查同一请求中的合成消息，不经过原生或插件记忆链路；该项通过不能证明跨会话能记住。',
   };
 }
@@ -138,6 +143,10 @@ export function deepReport(run, inventory = null) {
   const anyFailure = groups.some((row) => row.fail > 0);
   const incomplete = groups.some((row) => row.valid < row.planned);
   const coverageSummary = `本轮覆盖 ${groups.map((row) => row.name).join('、')}，共 ${groups.length} 组；其中“会话内事实更新”是合成对话测试，不是持久记忆检测。`;
+  const conclusion = !groups.some((row) => row.valid) ? '本次尚无有效结果，暂时无法判断。'
+    : anyFailure ? `本次发现未通过项，建议先复测对应场景。${incomplete ? '部分测试尚无完整有效结果。' : ''}这不等于模型整体能力下降或记忆插件异常。`
+      : incomplete ? '已完成的有效样本均通过，但测试尚不完整，暂时不能给出完整结论。'
+        : '本次所选项目的合成样本均通过，暂未观察到这些场景中的异常；日常长对话与记忆插件表现仍需另测。';
   return {
     method: DEEP_METHOD,
     runId: run.id,
@@ -145,10 +154,8 @@ export function deepReport(run, inventory = null) {
     groups,
     memoryScope: deepMemoryScope(inventory),
     coverageSummary,
-    summary: `${coverageSummary} ${!groups.some((row) => row.valid) ? '本次尚无有效结果，暂时无法判断。'
-      : anyFailure ? `本次发现未通过项，建议先复测对应场景。${incomplete ? '部分测试尚无完整有效结果。' : ''}这不等于模型整体能力下降或记忆插件异常。`
-        : incomplete ? '已完成的有效样本均通过，但测试尚不完整，暂时不能给出完整结论。'
-          : '本次所选项目的合成样本均通过，暂未观察到这些场景中的异常；日常长对话与记忆插件表现仍需另测。'}`,
+    conclusion,
+    summary: `${coverageSummary} ${conclusion}`,
     evidence: run.results.map(({ id, outcome, reason }) => ({ id,
       outcome: { pass: '通过', fail: '答错', invalid: '无法答题' }[outcome] ?? '未知',
       reason: RESULT_REASONS[reason] ?? '判定原因未知，需核查执行记录',
@@ -171,7 +178,7 @@ export function deepReportText(run, inventory = null) {
     `深度体检 ${DEEP_METHOD} | ${run.id}`, `状态：${run.state}；停止原因：${stopText}`,
     `模型：${run.model}；配置摘要：${run.fingerprint}`,
     '本轮检测项目：', report.coverageSummary,
-    '结果速读：', report.summary,
+    '结果速读：', report.conclusion,
     '记忆检测范围：', report.memoryScope.explanation,
     ...report.memoryScope.targets.map((target) => `${target.name}：${target.status}；${target.detail}`),
     '本次运行条件与消耗：',

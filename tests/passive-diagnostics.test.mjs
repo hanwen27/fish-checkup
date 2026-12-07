@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { readMemory } from '../src/collect.mjs';
 import { normalizeUsage, buildTokenReport, buildContextReport, buildMemoryReport, readBoundedJsonl, collectPassiveDiagnostics, passiveReportText } from '../src/passive-diagnostics.mjs';
 
 const until = Date.parse('2026-11-27T15:00:00Z'), since = until - 7 * 86400000;
@@ -71,4 +72,66 @@ test('real collector projects tool metadata without args, receipts, keys, memory
 test('missing source is unknown rather than zero or healthy', (t) => {
   const x = collectPassiveDiagnostics({ dataDir: temporary(t), snapshot: {}, now: until });
   assert.equal(x.usage.state, 'missing'); assert.equal(x.usage.knownTotal, null); assert.equal(x.context.p90Input, null); assert.match(x.usage.summary, /无法判断/);
+});
+
+test('memory retrieval categories preserve aggregate metrics and pass through telemetry', (t) => {
+  const dir = temporary(t);
+  const rows = [
+    { trigger: 'tool', chat: 'group:one', hits: ['entry'], injected: true },
+    { trigger: 'tool', chat: 'private:one', hits: [] },
+    { chat: 'private:one', hits: ['entry'], injected: true },
+    { chat: 42, hits: [], injected: true },
+    { hits: ['entry'], injected: false },
+    { trigger: 'auto', chat: 'group:one', hits: ['entry'], injected: true },
+    { chat: 'group:two', hits: [] },
+  ].map((row) => ({ at: record().ts, ms: 12, query: 'test', ...row }));
+  writeFileSync(join(dir, 'retrieve.jsonl'), [...rows, { at: 'invalid', trigger: 'tool' }, { at: '2027-01-01', trigger: 'tool' }, { at: '2026-10-01', chat: 'group:one' }].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const memory = readMemory(dir, { now: new Date(until) });
+  const triggers = {
+    tool: { total: 2, hits: 1, injected: 1, hitRate: .5 },
+    privateAuto: { total: 3, hits: 2, injected: 2, hitRate: 2 / 3 },
+    groupAuto: { total: 2, hits: 1, injected: 1, hitRate: .5 },
+  };
+  assert.deepEqual(memory.retrieve, { total: 7, hitRate: 4 / 7, injectedRate: 4 / 7, avgMs: 12, avgQueryLen: 4, triggers });
+  memory.entries = { total: 9, recent: 0 };
+  const telemetry = buildMemoryReport({ memory }).telemetry;
+  assert.deepEqual(telemetry.triggers, triggers); assert.equal(telemetry.entriesRecent, 0);
+  assert.match(telemetry.detail, /主动检索、私聊注入与群聊背景扫描/);
+  const legacy = buildMemoryReport({ memory: { ok: true, retrieve: { total: 0 } } }).telemetry;
+  assert.equal(legacy.triggers, null); assert.equal(legacy.entriesRecent, null);
+});
+
+test('empty retrieval categories keep unknown rates', (t) => {
+  const dir = temporary(t);
+  writeFileSync(join(dir, 'retrieve.jsonl'), '');
+  const retrieval = readMemory(dir, { now: new Date(until) }).retrieve;
+  for (const category of Object.values(retrieval.triggers)) assert.deepEqual(category, { total: 0, hits: 0, injected: 0, hitRate: null });
+  assert.equal(retrieval.total, 0); assert.equal(retrieval.hitRate, null);
+});
+
+test('context ratios describe historical samples against target and window', () => {
+  const snapshot = { config: { context: { maxTokens: 100 } } };
+  const records = normal([20, 40, 60, 80, 300].map((promptTokens) => record({ promptTokens }))).records;
+  const context = buildContextReport(records, snapshot, { contextWindow: 200, since, until });
+  assert.equal(context.estimatedMedianInput, 60); assert.equal(context.p90Input, 80);
+  assert.equal(context.medianToConfigured, .6); assert.equal(context.p90ToConfigured, .8);
+  assert.equal(context.medianToWindow, .3); assert.equal(context.p90ToWindow, .4);
+  assert.equal(context.scaleMax, 300);
+  assert.match(context.summary, /平时中位约占目标 60\.0%、P90 达 80\.0%/);
+  assert.match(context.summary, /历史样本参考，不代表单一模型实时占用/);
+  assert.equal(context.currentOccupancy, null); assert.equal(context.effectiveInputLimit, null);
+});
+
+test('context ratios stay null without samples or positive reference values', () => {
+  for (const maxTokens of [undefined, 0, 100]) {
+    const context = buildContextReport([], { config: { context: { maxTokens } } }, { contextWindow: 200 });
+    for (const key of ['medianToConfigured', 'p90ToConfigured', 'medianToWindow', 'p90ToWindow']) assert.equal(context[key], null);
+    assert.equal(context.scaleMax, 200);
+  }
+  assert.equal(buildContextReport([], {}).scaleMax, null);
+  const records = normal([record({ promptTokens: 0 })]).records;
+  const zero = buildContextReport(records, { config: { context: { maxTokens: 100 } } }, { contextWindow: 200 });
+  for (const key of ['medianToConfigured', 'p90ToConfigured', 'medianToWindow', 'p90ToWindow']) assert.equal(zero[key], 0);
+  const noReference = buildContextReport(records, { config: { context: { maxTokens: 0 } } }, { contextWindow: 0 });
+  for (const key of ['medianToConfigured', 'p90ToConfigured', 'medianToWindow', 'p90ToWindow']) assert.equal(noReference[key], null);
 });

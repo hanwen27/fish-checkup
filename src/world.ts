@@ -3,7 +3,7 @@
  *
  * 两块分开算，永不合并：
  *   · 硬件健康：六维评分，纯本地统计，零模型。
- *   · 人格测试：她自己答题出四字母，再用真实行为痕迹交叉验证。
+ *   · 人格测试：鱼鱼自己答题出四字母，再用真实行为痕迹交叉验证。
  *
  * 边界：
  *   · 只读。除 dataDir/self-checkup/ 之外不写任何路径。
@@ -31,7 +31,8 @@ import { readJsonFile } from './deployment.mjs';
 import { CooperativeCheckup } from './cooperative-checkup.mjs';
 import type { CooperativeHost } from './cooperative-host.ts';
 import { collectPassiveDiagnostics, passiveReportText } from './passive-diagnostics.mjs';
-import { buildMentalPack, collectMentalOverview, runMentalDeepScan } from './mental-checkup.mjs';
+import { buildMentalPack, collectMentalOverview, collectRuntimePromptStats, runMentalDeepScan } from './mental-checkup.mjs';
+import { buildOperationalQa } from './operational-qa.mjs';
 
 export const CHECKUP_ID = 'self-checkup';
 
@@ -82,6 +83,7 @@ export class CheckupWorld implements World {
   private readonly cooperative: CooperativeCheckup;
   private passiveCache: { at: number; report: ReturnType<typeof collectPassiveDiagnostics> } | null = null;
   private passiveInventoryState: unknown = null;
+  private activeWebPort: number | null = null;
   private mentalLastResult: unknown = null;
   private mentalBusy = false;
   private mentalAbort: AbortController | null = null;
@@ -137,7 +139,7 @@ export class CheckupWorld implements World {
     try {
       this.botDefaults = await loadBotDefaults(this.packageDir, this.botDir);
     } catch {
-      // 默认值不可用时，部署覆盖和其它报告来源仍能使用。
+      // 默认值不可用时，部署覆盖和其他报告来源仍能使用。
       this.botDefaults = undefined;
     }
     this.quiz = this.loadQuizState();
@@ -280,7 +282,7 @@ export class CheckupWorld implements World {
 
   /* ------------------------------------------------------------- 契约 */
 
-  /** 不进系统前缀：体检是她需要时去调的东西，不是每轮都要背的常识。 */
+  /** 不进系统前缀：体检是鱼鱼需要时去调的东西，不是每轮都要背的常识。 */
   envPromptVars(): Record<string, string> | null {
     return null;
   }
@@ -364,7 +366,7 @@ export class CheckupWorld implements World {
           id: 'hardware',
           title: lang === 'zh' ? '运行健康' : 'Operational health',
           description: lang === 'zh' ? '总览、Token 消耗、记忆状态与上下文适配' : 'Overview, token usage, memory status and context fit',
-          getMethods: ['report', 'passiveReport', 'passiveText', 'methodReport', 'methodText'],
+          getMethods: ['report', 'passiveReport', 'passiveText', 'methodReport', 'methodText', 'operationalQa'],
         },
         {
           id: 'persona',
@@ -404,7 +406,7 @@ export class CheckupWorld implements World {
             [`worlds.${CHECKUP_ID}.quizEnabled`]: {
               type: 'boolean',
               title: lang === 'zh' ? '允许奇遇小测' : 'Allow the curiosity quiz',
-              description: lang === 'zh' ? '关掉后她拿不到题，面板也不发起测验。' : 'When off, she cannot fetch items and the panel will not start a test.',
+              description: lang === 'zh' ? '关掉后鱼鱼拿不到题，面板也不发起测验。' : 'When off, Coo cannot fetch items and the panel will not start a test.',
               'x-hot': true,
             },
           },
@@ -414,6 +416,16 @@ export class CheckupWorld implements World {
   }
 
   async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === 'hardware' && method === 'operationalQa') {
+      const lang = pick(String(args?.[0] ?? 'zh'));
+      if (!this.passiveInventoryState) await this.readHostInventory();
+      const report = this.report(lang);
+      const passive = this.passiveReport();
+      const runtimePrompts = await this.readRuntimePrompts();
+      const runtimeStats = collectRuntimePromptStats(runtimePrompts, lang, null, this.readHostContextWindow());
+      const qa = buildOperationalQa({ report, passive, runtimeStats, dynamicExtensions: this.dynamicExtensionNames(), language: lang });
+      return { ok: true, qa };
+    }
     if (['hardware', 'persona', 'deep-checkup'].includes(panel) && ['methodReport', 'methodText', 'methodRefresh'].includes(method)) {
       return this.invoke('method', ({ methodReport: 'report', methodText: 'text', methodRefresh: 'refresh' } as Record<string, string>)[method], args);
     }
@@ -469,6 +481,7 @@ export class CheckupWorld implements World {
       return { ok: true };
     }
     if (method === 'report') {
+      if (!this.passiveInventoryState) await this.readHostInventory().catch(() => null);
       const report = this.report(pick(String(args?.[0] ?? 'zh')));
       if (panel === 'persona' && this.host?.cognition && !('custom' in report.personality.profile) && (report.personality.profile.cues?.length || report.personality.profile.recent.some((row) => !row.empty))) {
         Object.assign(report.personality.profile, { canGenerate: true });
@@ -480,7 +493,12 @@ export class CheckupWorld implements World {
       const lang = pick(String(args?.[0] ?? 'zh'));
       const runtimePrompts = await this.readRuntimePrompts();
       let companionName = '';
-      try { companionName = String(readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.displayName ?? '').trim(); } catch {}
+      try {
+        const compCfg = readJsonFile(join(this.homeDir, 'companion', 'config.json'));
+        companionName = String(compCfg?.displayName ?? '').trim();
+      } catch {}
+      const contextWindow = this.readHostContextWindow();
+      const { personality } = this.report(lang);
       return collectMentalOverview({
         workspaceDir: this.memoryDir,
         snapshot: this.safeSnapshot(),
@@ -488,6 +506,8 @@ export class CheckupWorld implements World {
         executor: this.deepExecutor,
         runtimePrompts,
         companionName: companionName || undefined,
+        contextWindow,
+        personality,
         language: lang,
       });
     }
@@ -632,6 +652,24 @@ export class CheckupWorld implements World {
     return copy;
   }
 
+  private dynamicExtensionNames(): string[] {
+    const rows = this.passiveInventoryState?.rows;
+    if (!Array.isArray(rows)) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const row of rows as Array<Record<string, unknown>>) {
+      if (row?.enabled === false) continue;
+      const id = String(row?.id ?? '').trim();
+      const name = String(row?.name ?? '').trim();
+      if (id === 'self-checkup' || name === 'cortico-world-self-checkup') continue;
+      const label = String(row?.label ?? (id || name)).trim();
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      names.push(label);
+    }
+    return names;
+  }
+
   private report(lang: 'zh' | 'en') {
     const quizResult = quizResultForState(this.quiz, 'zh');
     const report = buildReport(this.safeSnapshot(), {
@@ -641,6 +679,7 @@ export class CheckupWorld implements World {
       creativeResult: this.quiz.creative ?? null,
       language: lang,
       quizTakenAt: quizResult ? this.quiz.takenAt ?? null : null,
+      dynamicExtensions: this.dynamicExtensionNames(),
       live: {
         phases: this.live.phases,
         backoffs: this.live.backoffs,
@@ -668,12 +707,19 @@ export class CheckupWorld implements World {
     return { ...report, personality: { ...report.personality, profile: { ...profile, ...followup } } };
   }
 
-  private async readRuntimePrompts(): Promise<{ prompts: unknown[]; worlds: unknown[] } | null> {
-    let port = 17788;
+  private readHostContextWindow(): number | null {
+    let configuredWindow: number | null = null;
     try {
-      const configured = Number(readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.web?.port);
-      if (Number.isInteger(configured) && configured > 0 && configured <= 65535) port = configured;
+      const compCfg = readJsonFile(join(this.homeDir, 'companion', 'config.json'));
+      const configured = Number(compCfg?.context?.maxTokens ?? compCfg?.context?.targetTokens ?? 0);
+      if (Number.isFinite(configured) && configured >= 4096) configuredWindow = configured;
     } catch {}
+    const hostWindow = Number(this.host?.modelFacts?.contextWindow?.() ?? 0);
+    return Number.isFinite(hostWindow) && hostWindow >= 4096 ? hostWindow : configuredWindow;
+  }
+
+  private async readRuntimePrompts(): Promise<{ prompts: unknown[]; worlds: unknown[] } | null> {
+    const port = this.activeWebPort ?? this.configuredWebPort() ?? 17788;
     try {
       const [pRes, wRes] = await Promise.all([
         fetch(`http://127.0.0.1:${port}/api/prompts`, { signal: AbortSignal.timeout(1500), redirect: 'error' }),
@@ -689,17 +735,42 @@ export class CheckupWorld implements World {
     } catch { return null; }
   }
 
+  private configuredWebPort(): number | null {
+    try {
+      const configured = readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.web?.port;
+      return Number.isInteger(configured) && configured > 0 && configured <= 65535 ? configured : null;
+    } catch { return null; }
+  }
+
+  private async discoverWebPort(): Promise<{ port: number; value: any }> {
+    const configured = this.configuredWebPort();
+    const primary = configured ?? this.activeWebPort ?? 17788;
+    const request = async (port: number, timeout: number) => {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/api/extensions`, { signal: AbortSignal.timeout(timeout), redirect: 'error' });
+        return response.ok ? await response.json() : null;
+      } catch { return null; }
+    };
+    const identifies = (value: any) => Array.isArray(value?.extensions) && value.extensions.some((entry: any) => entry?.name === 'cortico-world-self-checkup' || entry?.worldId === 'self-checkup');
+    const first = await request(primary, 800);
+    if (identifies(first)) { this.activeWebPort = primary; return { port: primary, value: first }; }
+    if (configured !== null && configured !== 17788) {
+      this.activeWebPort = primary;
+      return { port: primary, value: first };
+    }
+    const candidates = await Promise.all([17788, 17789, 17790, 17791]
+      .filter((port) => port !== primary)
+      .map(async (port) => ({ port, value: await request(port, 600) })));
+    const match = candidates.find(({ value }) => identifies(value));
+    if (match) { this.activeWebPort = match.port; return match; }
+    return { port: primary, value: first };
+  }
+
   private async readHostInventory() {
     let inventory: { status: string; rows: unknown[]; detail: string } | null = null;
-    let port = 17788;
     try {
-      const configured = Number(readJsonFile(join(this.homeDir, 'companion', 'config.json'))?.web?.port);
-      if (Number.isInteger(configured) && configured > 0 && configured <= 65535) port = configured;
-    } catch {}
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/extensions`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
-      if (!response.ok) throw Error('inventory-http-failed');
-      const value = await response.json();
+      const { value } = await this.discoverWebPort();
+      if (!value) throw Error('inventory-http-failed');
       if (!Array.isArray(value?.extensions)) throw Error('inventory-invalid');
       inventory = { status: 'ready', detail: '本机宿主 /api/extensions 实时清单', rows: value.extensions
         .filter((item: any) => item && typeof item.name === 'string')

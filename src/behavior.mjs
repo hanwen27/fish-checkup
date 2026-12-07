@@ -28,8 +28,32 @@ function scale01(x) {
  * 代理指标：未被系统拦截的判断里，非静默决定比例（speakRate）和记录长度。
  * 这是接话倾向的代理值，不代表每条消息都已成功发出。
  */
-export function axisEI(memory) {
+export function effectiveReplyMetrics(memory, activity) {
+  const turns = activity?.turns;
+  if (turns?.totalRounds >= 20 && Number.isFinite(turns.replyRate)) {
+    return { source: 'turns', rate: turns.replyRate, total: turns.totalRounds, replied: turns.repliedRounds, silent: turns.silentRounds };
+  }
+  const decisions = memory?.decisions;
+  if (Number.isFinite(decisions?.speakRate)) return { source: 'decisions', rate: decisions.speakRate, total: decisions.total ?? 0 };
+  return null;
+}
+
+export function axisEI(memory, activity) {
   const d = memory?.decisions;
+  const effective = effectiveReplyMetrics(memory, activity);
+  if (effective?.source === 'turns') {
+    const len = activity?.medianLength ?? d?.medianLen;
+    const sSpeak = Math.max(0, Math.min(1, effective.rate / 0.75));
+    const score = Number.isFinite(len) ? r1((sSpeak * 0.6 + Math.max(0, Math.min(1, len / 120)) * 0.4) * 100) : null;
+    return {
+      axis: 'EI', score,
+      note: Number.isFinite(len) ? '按实际回应轮次与消息长度观察接话倾向。' : '缺少消息长度数据。',
+      evidence: [
+        { label: '实测轮次回应率', value: `${Math.round(effective.rate * 100)}% (${effective.replied}/${effective.total} 轮)` },
+        { label: '自主安静', value: `含 ${effective.silent} 轮自主 end_turn 安静，仅作行为线索，不直接等同外向度` },
+      ],
+    };
+  }
   if (!d || d.total < MIN_DECISIONS) {
     const effective = d?.total ?? 0;
     return {
@@ -74,13 +98,18 @@ export function axisEI(memory) {
 export function axisSN(memory) {
   const e = memory?.entries;
   const r = memory?.retrieve;
-  if (!e || e.total < MIN_ENTRIES) {
+  const filtered = e?.systemAutoCount > 0;
+  const total = filtered ? e.conversationalCount ?? 0 : e?.total ?? 0;
+  const filterEvidence = filtered ? [{ label: '已过滤自动日志', value: String(e.systemAutoCount), hint: '已过滤系统与扩展自动日志' }] : [];
+  if (!e || total < MIN_ENTRIES) {
+    if (filtered) return { axis: 'SN', score: null, note: `已过滤系统与扩展自动日志，对话记忆只有 ${total} 条，不够。`, evidence: filterEvidence };
     return { axis: 'SN', score: null, note: `记忆条目只有 ${e?.total ?? 0} 条，不够。`, evidence: [] };
   }
-  const div = Number.isFinite(e.tagDiversity) ? e.tagDiversity : null;
+  const diversity = filtered ? e.conversationalTagDiversity : e.tagDiversity;
+  const div = Number.isFinite(diversity) ? diversity : null;
   const qlen = Number.isFinite(r?.avgQueryLen) ? r.avgQueryLen : null;
   if (div === null) {
-    return { axis: 'SN', score: null, note: '缺少标签多样性数据。', evidence: [] };
+    return { axis: 'SN', score: null, note: '缺少标签多样性数据。', evidence: filterEvidence };
   }
   // 多样性 0..0.5 → 0..100（越高越 N）；检索词 0..40 字 → 0..100（越长越 N）。
   const sDiv = Math.max(0, Math.min(1, div / 0.5));
@@ -93,8 +122,9 @@ export function axisSN(memory) {
     score: r1(score),
     note: `标签多样性 ${r1(div)}，检索词平均 ${qlen === null ? '—' : r1(qlen)} 字。`,
     evidence: [
-      { label: '记忆条目', value: String(e.total) },
-      { label: '标签种类', value: String(e.tagCount ?? '—') },
+      ...filterEvidence,
+      { label: '记忆条目', value: String(total) },
+      { label: '标签种类', value: String((filtered ? e.conversationalTagCount : e.tagCount) ?? '—') },
       { label: '标签多样性', value: String(r1(div)) },
       { label: '检索词平均长度', value: qlen === null ? '—' : `${r1(qlen)} 字` },
     ],
@@ -111,13 +141,16 @@ export function axisTF(memory) {
   const e = memory?.entries;
   const d = memory?.decisions;
   const hasEmo = emo && emo.count >= 20 && Number.isFinite(emo.arousalSd);
-  const hasVal = (e?.valenceCount ?? e?.total) >= MIN_ENTRIES && Number.isFinite(e?.valenceNonZeroRatio);
+  const filtered = e?.systemAutoCount > 0;
+  const valenceCount = filtered ? e.conversationalValenceCount : e?.valenceCount ?? e?.total;
+  const valenceRatio = filtered ? e.conversationalValenceNonZeroRatio : e?.valenceNonZeroRatio;
+  const hasVal = (!filtered || e.explicitEmotionCount > 0) && valenceCount >= MIN_ENTRIES && Number.isFinite(valenceRatio);
   if (!hasEmo && !hasVal) {
     return { axis: 'TF', score: null, note: '情绪序列与条目都不够，判不了。', evidence: [] };
   }
   // arousal sd 0..0.35 → 0..1；valence 非零比例 0..1 直接用。
   const sArousal = hasEmo ? Math.max(0, Math.min(1, emo.arousalSd / 0.35)) : null;
-  const sVal = hasVal ? Math.max(0, Math.min(1, e.valenceNonZeroRatio)) : null;
+  const sVal = hasVal ? Math.max(0, Math.min(1, valenceRatio)) : null;
   const parts = [];
   if (sArousal !== null) parts.push({ v: sArousal, w: 0.5 });
   if (sVal !== null) parts.push({ v: sVal, w: 0.5 });
@@ -127,7 +160,7 @@ export function axisTF(memory) {
   let score = (1 - fLean) * 100;
   const conf = Number.isFinite(d?.avgConf) ? d.avgConf : null;
   if (conf !== null) score = score * 0.8 + Math.max(0, Math.min(1, conf)) * 20;
-  const nonNeutral = hasVal ? `${Math.round(e.valenceNonZeroRatio * 100)}%` : null;
+  const nonNeutral = hasVal ? `${Math.round(valenceRatio * 100)}%` : null;
   const notes = [hasEmo && `情绪唤醒波动 ${r1(emo.arousalSd)}`, nonNeutral && `已标注情绪的记忆中，非中性占 ${nonNeutral}`];
   return {
     axis: 'TF',
@@ -182,7 +215,7 @@ export function axisJP(memory) {
  * 缺轴时 letters 对应位置用 '?'，缺 ≥2 轴则不给代号（只在 UI 上说明缺什么）。
  */
 export function runBehavior(snapshot) {
-  const axes = [axisEI(snapshot?.memory), axisSN(snapshot?.memory), axisTF(snapshot?.memory), axisJP(snapshot?.memory)];
+  const axes = [axisEI(snapshot?.memory, snapshot?.activity), axisSN(snapshot?.memory), axisTF(snapshot?.memory), axisJP(snapshot?.memory)];
   return { ...composeLetters(axes), axes };
 }
 

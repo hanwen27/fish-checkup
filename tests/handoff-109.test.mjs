@@ -70,3 +70,26 @@ test('Legacy minute timestamps still work and same-minute duplicates are skipped
     assert.equal(evidence(result, '间隔不短于 10 分钟').value, '✓');
   });
 });
+
+test('Daytime burst and nighttime quiet stay healthy while consecutive sub-3m bursts fail', () => {
+  const gapsMin = [
+    8, 8, 8, 8,
+    ...Array.from({ length: 15 }, () => 20),
+    600, 600, 600,
+  ];
+  let cursor = start;
+  const burstyNames = [stamp(cursor)];
+  for (const g of gapsMin) { cursor += g * 60_000; burstyNames.push(stamp(cursor)); }
+  withNotes(burstyNames, (handoffs) => {
+    const result = handoffHealth(handoffs);
+    assert.equal(result.state, 'ok');
+    assert.equal(result.score, 90.1);
+    assert.equal(evidence(result, '间隔不短于 10 分钟').value, '~');
+    assert.ok(evidence(result, '作息节奏参考').hint.includes('不扣分'));
+  });
+  const loopNames = [0, 30, 32, 34, 90].map((m) => stamp(start + m * 60_000));
+  withNotes(loopNames, (handoffs) => {
+    const result = handoffHealth(handoffs);
+    assert.equal(evidence(result, '间隔不短于 10 分钟').value, '✗');
+  });
+});
