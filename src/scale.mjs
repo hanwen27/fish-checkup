@@ -111,7 +111,7 @@ export function explainCalibration(language = 'zh') {
     return [
       `Scoring rules ${CALIBRATION_VERSION}. Most raw scores use 100 − 100 × (1 − raw/100)^${CURVE_EXPONENT}. Base memory uses the mean of the checks it could read.`,
       'Weights: stability 22%, latency 15%, cache and cost 18%, context 15%, handoffs 15%, memory 15%. Overall scoring requires at least 75% weight coverage.',
-      'A scored dimension below 50 caps the total at 75. Missing stability or stability below 78 caps it at 84. The overall display is capped at 99 while live handoff and retrieval evidence is incomplete.',
+      'A scored dimension below 50 caps the total at 75. Missing stability or stability below 78 caps it at 84. Without weak dimensions, a weighted average of 98.5+ across all 6 dimensions reaches 100, with up to +5 bonus points (max 105) for peak scores.',
       'Daily charts need at least five observations on a day and two valid days. Four valid days are needed for comparison. The mean of the latest two or three valid days is compared with the median of earlier days.',
       'Apdex is supplementary evidence. Configuration and file checks report their observed scope separately.',
     ].join('\n');
@@ -119,7 +119,7 @@ export function explainCalibration(language = 'zh') {
   return [
     `评分口径 ${CALIBRATION_VERSION}。多数维度使用 100 − 100 × (1 − 原始分/100)^${CURVE_EXPONENT}。基础记忆按已观测的可读性检查取平均。`,
     '稳定性权重 22%，响应速度 15%，缓存与成本 18%，上下文 15%，交接 15%，记忆 15%。权重覆盖达到 75% 才显示总分。',
-    '任一已评分维度低于 50，总分最高 75。稳定性缺项或低于 78，总分最高 84。现有数据对实际接续和召回的覆盖有限，总分暂以 99 为上限。',
+    '任一已评分维度低于 50，总分最高 75。稳定性缺项或低于 78，总分最高 84。六维均在 90 以上且加权 ≥ 98.5 即算整体优秀（100 分）；全维满血表现还可额外触发 +1～+5 彩蛋加分（最高 105）。',
     '每日至少 5 条有效记录、至少 2 个有效日才显示折线。至少 4 个有效日才比较，取最近两到三个有效日的平均分，与更早有效日的中位数对比。',
     'Apdex（响应满意度指标）是辅助依据。配置和文件的检查结果单独显示通过范围。',
   ].join('\n');

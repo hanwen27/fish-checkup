@@ -8,14 +8,18 @@ export function formatCount(value) {
   return countFormatter.format(value);
 }
 const stateOf = (dimension) => ['bad', 'warn'].includes(dimension?.state) ? dimension.state : 'ok';
-const text = (language, zh, en) => language === 'en' ? en : zh;
+const text = (language, value, en) => {
+  if (Array.isArray(value)) return text(language, ...value);
+  if (value && typeof value === 'object') return language === 'en' ? value.en : value.zh;
+  return en === undefined ? value : language === 'en' ? en : value;
+};
 const item = (id, status, language, zh, en, detailZh, detailEn, targetView = null, targetLabel = null) => ({
   id, status,
   question: text(language, ...zh),
   answer: text(language, ...en),
   detail: text(language, detailZh, detailEn),
   targetView,
-  targetLabel: targetLabel ? text(language, ...targetLabel) : null,
+  targetLabel: targetLabel == null ? null : text(language, targetLabel),
 });
 
 export function buildOperationalQa({ report = null, passive = null, runtimeStats = null, dynamicExtensions = [], language = 'zh' } = {}) {
@@ -78,7 +82,7 @@ export function buildOperationalQa({ report = null, passive = null, runtimeStats
   const overview = passive?.memory?.overview;
   const telemetry = passive?.memory?.telemetry;
   let memoryItem;
-  if (overview?.workspace?.readable === false) memoryItem = item('memory', 'bad', language, ['好像记不住事？', 'Does memory seem unreliable?'], ['本地工作区记忆目录未就绪。', 'The local workspace memory directory is not ready.'], '请检查记忆目录可读性与配置。', 'Check memory-directory access and configuration.', 'memory-coverage', text(language, ['记忆覆盖', 'Memory coverage']));
+  if (overview?.workspace?.readable === false) memoryItem = item('memory', 'bad', language, ['好像记不住事？', 'Does memory seem unreliable?'], ['本地工作区记忆目录未就绪。', 'The local workspace memory directory is not ready.'], '请检查记忆目录可读性与配置。', 'Check memory-directory access and configuration.', 'memory-coverage', text(language, ['记忆状态', 'Memory status']));
   else if (telemetry?.triggers) {
     const tool = telemetry.triggers.tool;
     const privateAuto = telemetry.triggers.privateAuto;
@@ -92,13 +96,13 @@ export function buildOperationalQa({ report = null, passive = null, runtimeStats
           : ['尚无检索命中或条目写入证据，暂时无法判断。', 'No retrieval hits or memory writes are available to assess yet.'],
       `主动检索 ${formatCount(tool?.hits ?? 0)}/${formatCount(tool?.total ?? 0)} 命中 · 私聊/自动实注入 ${formatCount(privateAuto?.injected ?? 0)} 次；群聊背景扫描不计入好坏。`,
       `Active retrieval: ${formatCount(tool?.hits ?? 0)}/${formatCount(tool?.total ?? 0)} hits; private/automatic injections: ${formatCount(privateAuto?.injected ?? 0)}. Group background scans do not affect this assessment.`,
-      lowHit ? 'deep-checkup' : 'memory-coverage', text(language, lowHit ? ['隔离召回体测', 'Isolated recall test'] : ['记忆覆盖', 'Memory coverage']));
+      lowHit ? 'deep-checkup' : 'memory-coverage', text(language, lowHit ? ['隔离召回体测', 'Isolated recall test'] : ['记忆状态', 'Memory status']));
   }
   else if (memory?.score == null && !overview && !telemetry) memoryItem = item('memory', 'unknown', language, ['好像记不住事？', 'Does memory seem unreliable?'], ['记忆诊断数据还不够，暂时无法判断。', 'There is not enough memory-diagnostic data to tell yet.'], '尚无记忆维度、概览或遥测数据。', 'No memory dimension, overview, or telemetry is available.');
   else {
     const lowHit = isNum(telemetry?.hitRate) && telemetry.hitRate < 0.35;
     const memoryWarn = lowHit || ['warn', 'bad'].includes(memory?.state);
-    memoryItem = item('memory', memoryWarn ? 'warn' : 'ok', language, ['好像记不住事？', 'Does memory seem unreliable?'], memoryWarn ? [lowHit ? '记忆已录入但命中率偏低；建议做隔离召回体测。' : '记忆或提示词空间存在压力；建议做隔离召回体测。', lowHit ? 'Memory is recorded, but retrieval is low; run an isolated recall test.' : 'Memory or prompt space is under pressure; run an isolated recall test.'] : ['本地记忆与插件读写未见异常。', 'Local memory and plugin read/write show no clear issue.'], lowHit ? `命中率 ${formatPct(telemetry.hitRate)}。` : memory?.headline ?? '根据现有记忆诊断信息判断。', lowHit ? `Hit rate: ${formatPct(telemetry.hitRate)}.` : memory?.headline ?? 'Based on available memory diagnostics.', memoryWarn ? 'deep-checkup' : 'memory-coverage', text(language, memoryWarn ? ['隔离召回体测', 'Isolated recall test'] : ['记忆覆盖', 'Memory coverage']));
+    memoryItem = item('memory', memoryWarn ? 'warn' : 'ok', language, ['好像记不住事？', 'Does memory seem unreliable?'], memoryWarn ? [lowHit ? '记忆已录入但命中率偏低；建议做隔离召回体测。' : '记忆或提示词空间存在压力；建议做隔离召回体测。', lowHit ? 'Memory is recorded, but retrieval is low; run an isolated recall test.' : 'Memory or prompt space is under pressure; run an isolated recall test.'] : ['本地记忆与插件读写未见异常。', 'Local memory and plugin read/write show no clear issue.'], lowHit ? `命中率 ${formatPct(telemetry.hitRate)}。` : memory?.headline ?? '根据现有记忆诊断信息判断。', lowHit ? `Hit rate: ${formatPct(telemetry.hitRate)}.` : memory?.headline ?? 'Based on available memory diagnostics.', memoryWarn ? 'deep-checkup' : 'memory-coverage', text(language, memoryWarn ? ['隔离召回体测', 'Isolated recall test'] : ['记忆状态', 'Memory status']));
   }
   const passiveContext = passive?.context;
   const configured = passiveContext?.configured;

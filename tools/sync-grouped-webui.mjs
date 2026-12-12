@@ -28,7 +28,7 @@ export default {
   }
 };
 `;
-ui = ui.replaceAll('硬件健康', '运行健康').replaceAll('记忆覆盖', '记忆状态');
+ui = ui.replaceAll('硬件健康', '运行健康').replaceAll('记忆覆盖', '记忆状态').replaceAll('Memory coverage', 'Memory status');
 writeFileSync(file, ui);
 const cssFile = new URL('dist/webui.css', root);
 let css = readFileSync(cssFile, 'utf8');

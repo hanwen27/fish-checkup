@@ -80,10 +80,25 @@ test('Daily trends retain gaps and state why a score delta is unavailable', () =
 
 test('Stricter scale, score ceilings and brief report keep missing data distinguishable', () => {
   assert.ok(calibrate(80) > 84 && calibrate(80) < 85);
-  const ideal = [{ id: 'stability', score: 100, weight: .22 }, ...Array.from({ length: 5 }, (_, i) => ({
-    id: `item${i}`, score: 100, weight: .156,
-  }))];
-  assert.equal(summarize(ideal).overall, 99);
+  const ideal = [
+    { id: 'stability', score: 100, weight: .22 },
+    { id: 'latency', score: 100, weight: .15 },
+    { id: 'cache', score: 100, weight: .18 },
+    { id: 'context', score: 100, weight: .15 },
+    { id: 'handoff', score: 100, weight: .15 },
+    { id: 'memory', score: 100, weight: .15 },
+  ];
+  assert.equal(summarize(ideal).overall, 105);
+  assert.equal(summarize(ideal).bonus, 5);
+  const nearIdeal = [
+    { id: 'stability', score: 100, weight: .22 },
+    { id: 'latency', score: 99.2, weight: .15 },
+    { id: 'cache', score: 100, weight: .18 },
+    { id: 'context', score: 92, weight: .15 },
+    { id: 'handoff', score: 100, weight: .15 },
+    { id: 'memory', score: 100, weight: .15 },
+  ];
+  assert.equal(summarize(nearIdeal).overall, 104);
   assert.equal(summarize([{ ...ideal[0], score: 76 }, ...ideal.slice(1)]).overall, 84);
   assert.equal(summarize([{ ...ideal[0], score: null }, ...ideal.slice(1)]).overall, 84);
   const report = buildReport({ memory: { base: { state: 'ready', readable: 2, sampled: 2, constitution: true } } }, { language: 'zh' });
@@ -91,7 +106,7 @@ test('Stricter scale, score ceilings and brief report keep missing data distingu
   assert.match(brief, /这次还缺记录/);
   assert.doesNotMatch(brief, /都在正常|100 分/);
   assert.equal(report.hardware.dimensions.find(({ id }) => id === 'memory').checkLabel, '2/2 可读');
-  assert.ok(report.hardware.scoring.some((line) => line.includes('99')));
+  assert.ok(report.hardware.scoring.some((line) => line.includes('105')));
 });
 
 test('Quiz receipts wait for the other batch and score each batch with its own option order', () => {

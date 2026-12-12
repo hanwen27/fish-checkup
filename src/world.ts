@@ -36,13 +36,32 @@ import { buildOperationalQa } from './operational-qa.mjs';
 
 export const CHECKUP_ID = 'self-checkup';
 
+const PANEL_PALETTES = ['auto', 'navigator-dark', 'mint-dark', 'mint-light', 'crab-daisy-light'] as const;
+const QA_TONES = ['balanced', 'gentle', 'strict'] as const;
+
 export interface CheckupSection {
   enabled: boolean;
   sampleDays?: number;
   quizEnabled?: boolean;
+  panelPalette?: typeof PANEL_PALETTES[number];
+  critGridDefaultOpen?: boolean;
+  showFishBagu?: boolean;
+  scheduledReminder?: boolean;
+  heavyPromptPct?: number;
+  qaTone?: typeof QA_TONES[number];
 }
 
-export const CHECKUP_DEFAULTS: CheckupSection = { enabled: false, sampleDays: 7, quizEnabled: true };
+export const CHECKUP_DEFAULTS: Required<CheckupSection> = {
+  enabled: false,
+  sampleDays: 7,
+  quizEnabled: true,
+  panelPalette: 'auto',
+  critGridDefaultOpen: true,
+  showFishBagu: true,
+  scheduledReminder: false,
+  heavyPromptPct: 15,
+  qaTone: 'balanced',
+};
 
 type Snapshot = ReturnType<typeof collectAll>;
 
@@ -387,11 +406,42 @@ export class CheckupWorld implements World {
       ],
       invoke: (panel: string, method: string, args: unknown[]) => this.invoke(panel, method, args),
       config: [{
+        id: `world:${CHECKUP_ID}:appearance`,
+        owner: `world:${CHECKUP_ID}`,
+        schema: {
+          type: 'object',
+          title: lang === 'zh' ? '外观与主题' : 'Appearance & Theme',
+          properties: {
+            [`worlds.${CHECKUP_ID}.panelPalette`]: {
+              type: 'string',
+              title: lang === 'zh' ? '面板配色' : 'Panel palette',
+              description: lang === 'zh' ? '自动跟随宿主主题，也可选择领航员深色、薄荷深色、薄荷浅色或螃蟹雏菊浅色。' : 'Follow the host theme automatically, or choose Navigator Dark, Mint Dark, Mint Light, or Crab Daisy Light.',
+              enum: [...PANEL_PALETTES],
+              default: CHECKUP_DEFAULTS.panelPalette,
+              'x-hot': true,
+            },
+            [`worlds.${CHECKUP_ID}.critGridDefaultOpen`]: {
+              type: 'boolean',
+              title: lang === 'zh' ? '默认展开关键指标' : 'Expand key metrics by default',
+              description: lang === 'zh' ? '打开体检面板时展开关键指标网格。' : 'Expand the key metrics grid when opening the checkup panel.',
+              default: CHECKUP_DEFAULTS.critGridDefaultOpen,
+              'x-hot': true,
+            },
+            [`worlds.${CHECKUP_ID}.showFishBagu`]: {
+              type: 'boolean',
+              title: lang === 'zh' ? '显示鱼鱼八卦' : 'Show Fish Bagu',
+              description: lang === 'zh' ? '在心理体检页显示鱼鱼八卦。' : 'Show Fish Bagu on the wellbeing checkup page.',
+              default: CHECKUP_DEFAULTS.showFishBagu,
+              'x-hot': true,
+            },
+          },
+        },
+      }, {
         id: `world:${CHECKUP_ID}`,
         owner: `world:${CHECKUP_ID}`,
         schema: {
           type: 'object',
-          title: lang === 'zh' ? '采样' : 'Sampling',
+          title: lang === 'zh' ? '采样与测验' : 'Sampling & Quiz',
           description: lang === 'zh' ? '统计窗口决定看最近多少天的数据。' : 'The window controls how many days are summarised.',
           // 键必须是配置里的完整点分路径——框架按这个读取和写回，写短名会落到 config.json 顶层。
           properties: {
@@ -401,12 +451,48 @@ export class CheckupWorld implements World {
               minimum: 1,
               maximum: 90,
               multipleOf: 1,
+              'x-suffix': lang === 'zh' ? '天' : 'days',
               'x-hot': true,
             },
             [`worlds.${CHECKUP_ID}.quizEnabled`]: {
               type: 'boolean',
               title: lang === 'zh' ? '允许奇遇小测' : 'Allow the curiosity quiz',
               description: lang === 'zh' ? '关掉后鱼鱼拿不到题，面板也不发起测验。' : 'When off, Coo cannot fetch items and the panel will not start a test.',
+              'x-hot': true,
+            },
+            [`worlds.${CHECKUP_ID}.scheduledReminder`]: {
+              type: 'boolean',
+              title: lang === 'zh' ? '定时提醒体检' : 'Scheduled checkup reminder',
+              description: lang === 'zh' ? '默认关闭。开启后会周期性提醒你做体检。' : 'Off by default. Turn on to receive periodic checkup reminders.',
+              default: CHECKUP_DEFAULTS.scheduledReminder,
+              'x-hot': true,
+            },
+          },
+        },
+      }, {
+        id: `world:${CHECKUP_ID}:sensitivity`,
+        owner: `world:${CHECKUP_ID}`,
+        schema: {
+          type: 'object',
+          title: lang === 'zh' ? '体检提醒灵敏度' : 'Checkup Alert Sensitivity',
+          properties: {
+            [`worlds.${CHECKUP_ID}.heavyPromptPct`]: {
+              type: 'integer',
+              title: lang === 'zh' ? '提示词负担阈值' : 'Prompt load threshold',
+              description: lang === 'zh' ? '提示词占上下文窗口的比例达到此值时，标记为负担较重。' : 'Flag prompt load as heavy when it reaches this percentage of the context window.',
+              minimum: 8,
+              maximum: 60,
+              multipleOf: 1,
+              default: CHECKUP_DEFAULTS.heavyPromptPct,
+              'x-suffix': '%',
+              'x-hot': true,
+            },
+            [`worlds.${CHECKUP_ID}.qaTone`]: {
+              type: 'string',
+              title: lang === 'zh' ? '体检问答语气' : 'Checkup Q&A tone',
+              description: lang === 'zh' ? '选择均衡、温和或严格的提醒语气。' : 'Choose a balanced, gentle, or strict tone for checkup guidance.',
+              enum: [...QA_TONES],
+              default: CHECKUP_DEFAULTS.qaTone,
               'x-hot': true,
             },
           },
@@ -498,8 +584,8 @@ export class CheckupWorld implements World {
         companionName = String(compCfg?.displayName ?? '').trim();
       } catch {}
       const contextWindow = this.readHostContextWindow();
-      const { personality } = this.report(lang);
-      return collectMentalOverview({
+      const { personality, uiPrefs } = this.report(lang);
+      const overview = collectMentalOverview({
         workspaceDir: this.memoryDir,
         snapshot: this.safeSnapshot(),
         inventory: this.passiveInventoryState,
@@ -510,6 +596,7 @@ export class CheckupWorld implements World {
         personality,
         language: lang,
       });
+      return { ...overview, uiPrefs };
     }
     if (panel === 'persona' && method === 'mentalStatus') {
       return { ok: true, busy: this.mentalBusy, lastResult: this.mentalLastResult };
@@ -670,6 +757,21 @@ export class CheckupWorld implements World {
     return names;
   }
 
+  private uiPrefs() {
+    let saved: Partial<CheckupSection> | undefined;
+    try {
+      saved = readJsonFile(join(this.botDir, 'config.json'))?.worlds?.[CHECKUP_ID];
+    } catch {}
+    return {
+      panelPalette: saved?.panelPalette ?? this.cfg.panelPalette ?? CHECKUP_DEFAULTS.panelPalette,
+      critGridDefaultOpen: saved?.critGridDefaultOpen ?? this.cfg.critGridDefaultOpen ?? CHECKUP_DEFAULTS.critGridDefaultOpen,
+      showFishBagu: saved?.showFishBagu ?? this.cfg.showFishBagu ?? CHECKUP_DEFAULTS.showFishBagu,
+      scheduledReminder: saved?.scheduledReminder ?? this.cfg.scheduledReminder ?? CHECKUP_DEFAULTS.scheduledReminder,
+      heavyPromptPct: saved?.heavyPromptPct ?? this.cfg.heavyPromptPct ?? CHECKUP_DEFAULTS.heavyPromptPct,
+      qaTone: saved?.qaTone ?? this.cfg.qaTone ?? CHECKUP_DEFAULTS.qaTone,
+    };
+  }
+
   private report(lang: 'zh' | 'en') {
     const quizResult = quizResultForState(this.quiz, 'zh');
     const report = buildReport(this.safeSnapshot(), {
@@ -704,7 +806,7 @@ export class CheckupWorld implements World {
       hasBaseline: Array.isArray(seen?.signals),
       seenKey: JSON.stringify(profile.signals.map(({ kind, key }) => [kind, key])),
     };
-    return { ...report, personality: { ...report.personality, profile: { ...profile, ...followup } } };
+    return { ...report, personality: { ...report.personality, profile: { ...profile, ...followup } }, uiPrefs: this.uiPrefs() };
   }
 
   private readHostContextWindow(): number | null {

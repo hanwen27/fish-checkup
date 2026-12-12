@@ -493,7 +493,7 @@ export function contextConfig(config, contextWindow) {
   return dim('context', '上下文配置', 0.15, {
     state: grade(score),
     score: round1(score),
-    checks: { passed: full, sampled: known.length, total: checks.length },
+    checks: { passed: full, sampled: known.length, total: known.length },
     headline: full === known.length
       ? (unknown > 0 ? `能判的 ${known.length} 项都在合理区间，${unknown} 项缺值没算。` : '五项配置都在合理区间。')
       : near === known.length
@@ -792,10 +792,25 @@ export function summarize(dims) {
   const crippled = scored.some((d) => d.score < 50);
   const stabilityDimension = dims.find(({ id }) => id === 'stability');
   const stabilityNeedsAttention = stabilityDimension && (!Number.isFinite(stabilityDimension.score) || stabilityDimension.score < 78);
-  const ceiling = crippled ? 75 : stabilityNeedsAttention ? 84 : 99;
-  const overall = Math.min(Math.round(raw), ceiling);
+  const ceiling = crippled ? 75 : stabilityNeedsAttention ? 84 : 100;
+  const rounded = Math.round(raw);
+  const allSolid = scored.length >= 6 && scored.every((d) => d.score >= 90);
+  // 方案 A：无短板且整体优秀（全维 >= 90 且加权 >= 98.5）直接记 100；
+  // 方案 B：在整体优秀基础上叠加真实满血彩蛋分（最高 +5 -> 105）。
+  let overall = Math.min(rounded, ceiling);
+  let bonus = 0;
+  if (!crippled && !stabilityNeedsAttention && allSolid && raw >= 98.5) {
+    overall = 100;
+    const byId = Object.fromEntries(scored.map((d) => [d.id, d.score]));
+    if (scored.every((d) => d.score >= 97)) bonus += 1;
+    if ((byId.stability ?? 0) >= 100) bonus += 1;
+    if ((byId.latency ?? 0) >= 99) bonus += 1;
+    if ((byId.cache ?? 0) >= 100) bonus += 1;
+    if ((byId.handoff ?? 0) >= 100 && (byId.memory ?? 0) >= 100) bonus += 1;
+    overall += bonus;
+  }
   return { overall, ...levelOf(overall), unknownCount, scoredCount: scored.length, coverage: round1(coverage),
-    crippled, scoreLimit: Math.round(raw) > ceiling ? ceiling : null, calibration: CALIBRATION_VERSION };
+    crippled, bonus, scoreLimit: rounded > ceiling ? ceiling : null, calibration: CALIBRATION_VERSION };
 }
 
 /**

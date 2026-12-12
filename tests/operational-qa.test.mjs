@@ -96,3 +96,49 @@ test('English output contains no Chinese leakage', () => {
   const result = buildOperationalQa({ language: 'en', runtimeStats: { totalEstTokens: 100, windowPct: 1 } });
   assert.doesNotMatch(JSON.stringify(result), /[\u3400-\u9fff]/);
 });
+
+test('all four jump labels match localized panel names', () => {
+  for (const language of ['zh', 'en']) {
+    const result = buildOperationalQa({
+      language,
+      report: { hardware: { dimensions: [{ id: 'latency', score: 95, state: 'ok' }] } },
+      passive: { usage: { requests: 10 }, memory: { overview: { workspace: { readable: true } } } },
+      runtimeStats: { totalEstTokens: 100, windowPct: 1 },
+    });
+    assert.deepEqual(result.items.map((entry) => entry.targetLabel), language === 'en'
+      ? ['Stability & latency details', 'View usage', 'Memory status', 'Context fit']
+      : ['稳定性与延迟细节', '查看用量', '记忆状态', '上下文适配']);
+    assert.equal(result.items[2].targetView, 'memory-coverage');
+    for (const memory of [
+      { overview: { workspace: { readable: false } } },
+      { telemetry: { triggers: { tool: { total: 4, hits: 4, hitRate: 1 } } } },
+    ]) {
+      const entry = buildOperationalQa({ language, passive: { memory } }).items[2];
+      assert.equal(entry.targetView, 'memory-coverage');
+      assert.equal(entry.targetLabel, language === 'en' ? 'Memory status' : '记忆状态');
+    }
+  }
+});
+
+test('localization inputs and score ring bonus labels', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { runInNewContext } = await import('node:vm');
+  const qa = readFileSync(new URL('../src/operational-qa.mjs', import.meta.url), 'utf8');
+  const helper = qa.slice(qa.indexOf('const text ='), qa.indexOf('const item ='));
+  const localize = runInNewContext(`${helper}; text`);
+  for (const language of ['zh', 'en']) {
+    const expected = language === 'en' ? 'Memory status' : '记忆状态';
+    assert.equal(localize(language, expected), expected);
+    assert.equal(localize(language, ['记忆状态', 'Memory status']), expected);
+    assert.equal(localize(language, { zh: '记忆状态', en: 'Memory status' }), expected);
+  }
+  const ui = readFileSync(new URL('../dist/webui.js', import.meta.url), 'utf8');
+  assert.match(ui, /'memory-coverage', zh \? '记忆状态' : 'Memory status'/);
+  const start = ui.indexOf('function scoreRing(');
+  const fn = ui.slice(start, ui.indexOf('\r\n}', start) + 3);
+  const document = { createElementNS: () => ({ children: [], setAttribute() {}, append(child) { this.children.push(child); } }) };
+  const scoreRing = runInNewContext(`${fn}; scoreRing`, { document });
+  for (const score of [0, 99, 100, 101, 102, 103, 104, 105, NaN]) {
+    assert.equal(scoreRing(score).children.at(-1).textContent, score > 100 ? `MAX+${score - 100}` : '/100');
+  }
+});
