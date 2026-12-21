@@ -10,6 +10,7 @@ const T = {
     loading: '读取中…',
     refresh: '刷新',
     copy: '复制报告',
+    copyAi: '复制给 AI 问诊',
     copied: '已复制',
     failed: '读取失败',
     overall: '总分',
@@ -90,6 +91,7 @@ const T = {
     loading: 'Reading…',
     refresh: 'Refresh',
     copy: 'Copy report',
+    copyAi: 'Copy for AI',
     copied: 'Copied',
     failed: 'Failed to read',
     overall: 'Overall',
@@ -622,7 +624,7 @@ function renderHardware(ctx, report, actions) {
   refresh.addEventListener('click', () => void actions.refresh(), { signal: ctx.signal });
   const copy = el('button', 'sc-btn sc-btn-ghost', t.copy);
   copy.addEventListener('click', () => void copyReport(ctx, copy, t), { signal: ctx.signal });
-  heroActions.append(refresh, copy);
+  heroActions.append(refresh, copy, (() => { const b = el('button', 'sc-btn sc-btn-ghost', t.copyAi); b.addEventListener('click', () => void copyAgentPack(ctx, b, t), { signal: ctx.signal }); return b; })());
   stateBlock.append(heroActions);
   heroHead.append(stateBlock);
   hero.append(heroHead);
@@ -649,7 +651,7 @@ function renderHardware(ctx, report, actions) {
   hero.append(meta);
   root.append(hero);
 
-  /* ---- 形状 + 排序：雷达看轮廓，横条看谁拖后腿 ---- */
+/* ---- 形状 + 排序：雷达看轮廓，横条看谁拖后腿 ---- */
   const chart = el('div', 'sc-hw-chart');
   const chartLeft = el('div', 'sc-hw-chart-left');
   chartLeft.append(hardwareRadar(dims));
@@ -658,6 +660,27 @@ function renderHardware(ctx, report, actions) {
   if (dims.length) chartRight.append(hwBars(dims, t));
   chart.append(chartLeft, chartRight);
   root.append(chart);
+  if (report?.extensionDiagnosis) {
+    const extDiag = report.extensionDiagnosis;
+    const card = el('div', `sc-ext-diag sc-ext-diag-${extDiag.status || 'unknown'}`);
+    const head = el('div', 'sc-ext-diag-head');
+    const titleWrap = el('div', 'sc-ext-diag-title-wrap');
+    const badgeText = extDiag.status === 'warn' ? (zh ? '需留意' : 'Check') : extDiag.status === 'ok' ? (zh ? '无明显冲突' : 'Clear') : (zh ? '未读清单' : 'Unknown');
+    titleWrap.append(el('span', 'sc-ext-diag-title', zh ? '插件与冲突速查' : 'Extensions & Conflicts'), el('span', `sc-ext-diag-badge sc-ext-diag-badge-${extDiag.status || 'unknown'}`, badgeText));
+    head.append(titleWrap);
+    const jumpMem = el('button', 'sc-btn sc-btn-ghost sc-ext-diag-btn', zh ? '查看扩展与记忆 →' : 'Extensions & memory →');
+    jumpMem.addEventListener('click', () => ctx.navigate?.('memory-coverage'), { signal: ctx.signal });
+    head.append(jumpMem);
+    card.append(head, el('p', 'sc-ext-diag-summary', zh ? extDiag.summaryZh : extDiag.summaryEn));
+    const issues = [...(extDiag.conflicts ?? []), ...(extDiag.warnings ?? [])];
+    if (issues.length) {
+      const list = el('ul', 'sc-ext-diag-list');
+      for (const item of issues) list.append(el('li', '', zh ? item.zh : item.en));
+      card.append(list);
+    }
+    root.append(card);
+  }
+
 
   const items = sum.top || sum.rest
     ? [...(sum.top ?? []), ...(sum.rest ?? []), ...(sum.unknown ?? [])]
@@ -1230,7 +1253,6 @@ function renderPersona(ctx, report, panelActions) {
   }
   hero.append(portraitFrame, heroText);
   root.append(hero);
-
   const columns = el('div', 'sc-profile-columns');
   const analysis = el('section', 'sc-profile-card');
   const analysisHead = el('div', 'sc-profile-head');
@@ -1663,6 +1685,19 @@ function renderMethod(ctx, report) {
 
 /* ------------------------------------------------------------------ 公共 */
 
+async function copyAgentPack(ctx, btn, t) {
+  try {
+    const res = await ctx.invoke('agentPack', [ctx.lang]);
+    const text = typeof res?.text === 'string' ? res.text : '';
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+    const prev = btn.textContent;
+    btn.textContent = t.copied;
+    ctx.timeout(() => { btn.textContent = prev; }, 1500);
+  } catch (err) {
+    btn.textContent = err?.message ?? t.failed;
+  }
+}
+
 async function copyReport(ctx, btn, t) {
   try {
     const res = await ctx.invoke('text');
@@ -1907,44 +1942,69 @@ function makeDeepCheckupPanel() {
       }
 
       function renderPreflight(content) {
-        const lead = make('div', 'sc-deep-intro');
-        lead.append(make('h2', '', '深度体检'), make('p', '', '用 23 道独立合成小测给鱼鱼做一次状态体测（上下文保持 / 指令服从 / 事实更新 / 逻辑理解 / 工具调用）——只看状态是否健康、不分三六九等，绝不读取真实聊天，也不写入主会话和真实记忆。'));
-        content.append(lead, note('本次测试会消耗少量 Token，完全隔离运行；点击停止可阻止后续请求。', true));
-        if (preflight && !preflight.ready) {
-          const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
-          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
-        }
         const budget = make('div', 'sc-deep-budget-grid sc-deep-preflight-grid');
         const plan = preflight?.plan;
         const compactTok = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? num(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
-        budget.append(
-          fact('当前被测模型', plan?.model ?? status?.capability?.model ?? '未选择', '来自本机当前 Coo 配置'),
-          fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试'),
-          fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限'),
-        );
+        const fModel = fact('当前被测模型', plan?.model ?? status?.capability?.model ?? '未选择', '来自本机当前 Coo 配置');
+        fModel.classList.add('sc-deep-fact-accent');
+        const fReq = fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试');
+        fReq.classList.add(plan ? 'sc-deep-fact-cool' : 'sc-deep-fact-muted');
+        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限');
+        fTok.classList.add(plan ? 'sc-deep-fact-warn' : 'sc-deep-fact-muted');
+        budget.append(fModel, fReq, fTok);
+        const suiteMeta = [
+          { key: 'context', label: '上下文', count: 3, color: 'var(--sc-cool, #4f9ef8)' },
+          { key: 'instructions', label: '指令', count: 4, color: 'var(--sc-accent, #4fd1a5)' },
+          { key: 'working-memory', label: '事实', count: 4, color: '#9b87f5' },
+          { key: 'comprehension', label: '逻辑', count: 6, color: 'var(--sc-warm, #eab078)' },
+          { key: 'tool-calling', label: '工具', count: 6, color: '#ec7c92' },
+        ];
+        const activeSuite = suiteMeta.filter((s) => selected.has(s.key));
+        const totalSuite = activeSuite.reduce((sum, s) => sum + s.count, 0);
+        const suiteBar = make('div', 'sc-deep-suite-wrap');
+        const barTrack = make('div', 'sc-deep-suite-bar');
+        const barLegend = make('div', 'sc-deep-suite-legend');
+        for (const s of activeSuite) {
+          const seg = make('span', 'sc-deep-suite-seg');
+          seg.style.flex = String(s.count);
+          seg.style.background = s.color;
+          seg.title = `${s.label} ${s.count} 题`;
+          barTrack.append(seg);
+          const leg = make('span', 'sc-deep-suite-leg');
+          const dot = make('i', 'sc-deep-suite-dot'); dot.style.background = s.color;
+          leg.append(dot, document.createTextNode(`${s.label} ${s.count}题`));
+          barLegend.append(leg);
+        }
+        if (totalSuite > 0) suiteBar.append(barTrack, barLegend);
         const modeChips = make('div', 'sc-deep-hero-meta');
         modeChips.append(
-          make('span', 'sc-deep-chip', '数据类型 · 合成测试材料'),
+          make('span', 'sc-deep-chip', `合成题库 · 已选 ${totalSuite} / 23 题`),
           make('span', 'sc-deep-chip', '隔离保护 · 不写持久记忆'),
           make('span', 'sc-deep-chip', '工具权限 · 禁用'),
         );
         const step1 = make('div', 'sc-deep-card-body');
-        step1.append(budget, modeChips);
-        content.append(section('1. 模型与预估消耗', step1, '预检不调用模型'));
+        step1.append(budget, ...(totalSuite > 0 ? [suiteBar] : []), modeChips);
+        content.append(section('1. 模型与题库分布', step1, '预检不调用模型'));
+        if (preflight && !preflight.ready) {
+          const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
+          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
+        }
 
         const groups = make('div', 'sc-deep-card-body');
+        const optGrid = make('div', 'sc-deep-opt-grid');
         for (const [key, name] of Object.entries(groupNames)) {
-          const row = make('label', 'sc-deep-option');
+          const row = make('label', 'sc-deep-option sc-deep-option-compact');
           const input = make('input'); input.type = 'checkbox'; input.checked = selected.has(key); input.disabled = busy || active();
           input.addEventListener('change', () => { input.checked ? selected.add(key) : selected.delete(key); invalidate(); paint(); }, { signal: ctx.signal });
           const copy = make('div'); copy.append(make('b', '', name), make('small', '', {
-            context: '考法：在 2K / 8K / 16K 噪音材料的开头、中间、结尾藏入代号，看长对话会不会漏看。',
-            instructions: '考法：要求严格只回纯 JSON，再故意发 4 轮诱导话术，看抗干扰与规则服从度。',
-            'working-memory': '考法：同一轮对话先给旧信息再当场更正，看会不会立刻按最新说法改口（不碰真实记忆）。',
-            comprehension: '考法：通过多条件筛选、反话潜台词、抓逻辑矛盾与因果排序 4 题，测听不听得懂话、逻辑清不清醒。',
-            'tool-calling': '考法：下发纯虚构沙盒假工具 checkup_echo（绝不执行真实操作），测能不能唤起工具、传参类型对不对、闲聊时乱不乱调。',
-          }[key])); row.append(input, copy); groups.append(row);
+            context: '2K–16K 长文埋点，测漏看率',
+            instructions: '纯 JSON + 4 轮诱导，测规则服从',
+            'working-memory': '同轮当场改口，测即时更新',
+            comprehension: '反话/矛盾/因果 4 题，测逻辑',
+            'tool-calling': '虚构假工具，测传参与克制',
+          }[key])); row.append(input, copy); optGrid.append(row);
         }
+        groups.append(optGrid);
         const advLimits = make('details', 'sc-deep-drawer');
         advLimits.append(make('summary', '', '高级：自定义请求与 Token 上限'));
         const fields = make('div', 'sc-deep-limit-grid');
@@ -1974,6 +2034,7 @@ function makeDeepCheckupPanel() {
         const moreDrawer = make('details', 'sc-deep-drawer');
         moreDrawer.append(make('summary', '', '展开查看记忆范围、数据处理与运行保护详情'));
         const moreBody = make('div', 'sc-deep-drawer-body');
+        moreBody.append(note('本次测试会真实消耗 Token（实际账单与单价由模型服务方决定，本插件无法按消费金额封顶），完全隔离运行；点击停止可阻止后续请求。', true));
         moreBody.append(memoryScopeCard(status?.memoryScope));
         if (preflight?.capability?.dataScope) moreBody.append(make('p', 'sc-deep-footnote', `执行器发送范围：${preflight.capability.dataScope}`));
         for (const text of preflight?.disclosure ?? [
@@ -2402,7 +2463,38 @@ function makeDeepCheckupPanel() {
           tab.setAttribute('aria-current', selected ? 'page' : 'false');
           tabs.append(tab);
         }
-        root.append(tabs);
+        if (ctx.toolbarSlot) ctx.toolbarSlot.replaceChildren(tabs);
+        else root.append(tabs);
+        if (typeof renderGuideStrip === 'function') {
+          const deepTips = {
+            preflight: { text: '第 1 步 / 共 3 步：先核对检测模型、抽样范围与费用说明，确认无误后在下方发起实测。', nextKey: 'report', nextLabel: '查看历史报告 →' },
+            running: { text: '第 2 步 / 共 3 步：正在隔离环境中逐项实测，可随时点击停止，已完成的项目会保留结果。' },
+            report: { text: '第 3 步 / 共 3 步：查看各维度实测得分、未结算提示与改进建议；可回到启动前发起新一轮。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
+            cooperative: { text: '联动验证：在隔离沙盒中实测 COO 记忆与工具交接链路是否真实打通。' },
+          };
+          const reopen = button('导览', () => deepGuide.open());
+          reopen.className = 'sc-deep-button sc-guide-reopen' + (ctx.toolbarActions ? '' : ' sc-guide-reopen-inline');
+          const deepGuide = renderGuideStrip({
+            groupKey: 'deep-checkup',
+            tips: deepTips,
+            activeKey: stage,
+            zh: true,
+            badge: '流程导览',
+            onNavigate: (key) => { stage = key; error = ''; paint(); },
+            onToggle: (hidden) => { reopen.hidden = !hidden; },
+          });
+          if (ctx.toolbarActions) {
+            for (const old of Array.from(ctx.toolbarActions.children)) {
+              if (String(old.className).includes('sc-guide-reopen') && old !== guideBtnNode()) old.remove?.();
+            }
+            function guideBtnNode() { return ctx.helpButton ?? null; }
+            if (ctx.helpButton?.parentNode === ctx.toolbarActions) ctx.toolbarActions.insertBefore(reopen, ctx.helpButton);
+            else ctx.toolbarActions.prepend(reopen);
+          } else {
+            tabs.append(reopen);
+          }
+          root.append(deepGuide.el);
+        }
         if (status?.storageError || status?.loadError) root.append(note('检测记录未能可靠保存或读取；请先核对本地记录，避免遗漏未结算消耗。', true));
         if (error) { const node = note(error, true); node.setAttribute('role', 'alert'); root.append(node); }
         const content = make('div', 'sc-deep-content'); root.append(content);
@@ -2450,9 +2542,10 @@ function makePassivePanel(view) {
       return `${p.toFixed(1)}%`;
     };
     const root = el('div', 'sc-deep-root sc-pass-root'); ctx.root.append(root);
+    const body = el('div');
     const head = el('header', 'sc-pass-head'); const lead = el('div'); lead.append(el('h2', '', titles[view]), el('p', '', '日常被动诊断 · 本地只读 · 不额外调用模型'));
-    const actions = el('div', 'sc-pass-actions'); head.append(lead, actions); root.append(head);
-    const body = el('div'); root.append(body); let data = null, busy = false, notice = '';
+    const actions = el('div', 'sc-pass-actions'); head.append(lead, actions);
+    root.append(body, head); let data = null, busy = false, notice = '';
     const button = (text, fn) => { const b = el('button', 'sc-deep-button', text); b.type = 'button'; b.addEventListener('click', fn, { signal: ctx.signal }); return b; };
     const box = (text, warn = false) => el('p', `sc-deep-callout${warn ? ' sc-deep-callout-warn' : ''}`, text);
     const card = (title, content, help = '') => { const n = el('section', 'sc-deep-card'); n.append(el('h3', '', title)); if (help) n.append(el('p', 'sc-pass-muted', help)); n.append(content); return n; };
@@ -2476,19 +2569,51 @@ function makePassivePanel(view) {
     };
     function renderTokens() {
       const u = data.usage, a = data.activity;
-      body.append(box(u.summary, u.complete < u.requests || u.state !== 'ready'));
-      body.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
+      const tokOk = u.state === 'ready' && u.complete === u.requests && u.requests > 0;
+      const tokTone = !u.requests ? 'unknown' : tokOk ? 'ok' : 'warn';
+      const tokBadge = !u.requests ? '暂无样本' : tokOk ? '计量完整' : '部分缺报';
+      const tokHero = el('section', `sc-ctx-hero sc-ctx-hero-${tokTone}`);
+      const tokTop = el('div', 'sc-ctx-hero-top');
+      const tokTitle = el('div', 'sc-ctx-hero-title');
+      tokTitle.append(
+        el('span', `sc-pass-pill sc-pass-pill-${tokTone === 'ok' ? 'ok' : tokTone === 'warn' ? 'warn' : 'muted'}`, tokBadge),
+        el('h3', '', `Token 消耗总览${u.days?.length ? ` · 近 ${u.days.length} 天` : ''}`),
+      );
+      const tokFig = el('div', 'sc-ctx-hero-figure');
+      const totalTok = u.inputKnown + u.outputKnown ? token(u.knownTotal) : { text: '未知', title: null };
+      const tokFigVal = el('strong', '', totalTok.text);
+      if (totalTok.title) tokFigVal.title = totalTok.title;
+      tokFig.append(
+        tokFigVal,
+        el('small', '', `已知合计（${format(u.complete)}/${format(u.requests)} 条完整计量）`),
+      );
+      tokTop.append(tokTitle, tokFig);
+      const tokChips = el('div', 'sc-mem-chips');
+      const cacheTone = !Number.isFinite(u.cacheRate) ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : u.cacheRate < 0.4 ? ' sc-chip-warn' : ' sc-chip-cool';
+      tokChips.append(
+        el('span', 'sc-deep-chip sc-chip-cool', `输入 ${u.inputKnown ? token(u.input).text : '未知'}`),
+        el('span', 'sc-deep-chip sc-chip-ok', `输出 ${u.outputKnown ? token(u.output).text : '未知'}`),
+        el('span', `sc-deep-chip${cacheTone}`, `配对缓存命中 ${percent(u.cacheRate)}`),
+        el('span', 'sc-deep-chip', `用量记录 ${format(u.requests)} 条`),
+      );
+      tokHero.append(tokTop, tokChips, el('p', 'sc-ctx-hero-desc', u.summary));
+      body.append(tokHero);
+      const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`));
+      const detailDrawer = el('details', 'sc-deep-card sc-ctx-drawer');
+      detailDrawer.append(el('summary', '', '查看明细指标（已知输入／输出／缓存／失败量）'));
+      const detailBody = el('div', 'sc-ctx-drawer-body');
+      detailBody.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
         tile('已知输出', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条已回报`),
         tile('已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入 + 输出；缺报部分未计入'),
         tile('用量记录', format(u.requests), `完整计量 ${format(u.complete)} 条`),
         tile('配对样本缓存命中', percent(u.cacheRate), `${u.cacheKnown}/${u.requests} 条可计算；缓存包含在输入中`),
         tile('失败／取消／丢弃的已知量', u.requests ? token(u.failedKnown) : '未知', '计入总量；未上报用途与状态不猜测')));
-      const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`)); body.append(charts);
-      body.append(card('缓存与输出计量', tiles(
+      detailBody.append(card('缓存与输出计量', tiles(
         tile('配对样本缓存输入', u.cacheKnown ? token(u.cached) : '未知', '已包含在输入量中'),
         tile('配对样本未缓存输入', token(u.uncachedPaired), '仅输入与缓存都回报的样本'),
         tile('已知推理 Token', u.reasoningKnown ? token(u.reasoning) : '未知', '通常属于输出，不重复加总'),
       )));
+      detailDrawer.append(detailBody);
       const fallbackLabels = {
         qqbot: 'QQ 群聊', terrarium: '生态缸', ego: 'Ego 浏览器', socialmedia: '小鲸鱼爱冲浪',
         'self-checkup': '体检报告', parlor: '客厅', starpost: '星邮', feast: '鱼的每一天',
@@ -2553,6 +2678,7 @@ function makePassivePanel(view) {
       });
       pluginBody.append(table(['插件', '消耗占比', '消耗量', '调用次数'], pluginRows));
       body.append(card('各插件消耗排行', pluginBody, 'Coo 账单未按插件拆分；有独立上报时优先显示实报 Token，其余按工具回执体量估算带入 Token。'));
+      body.append(charts, detailDrawer);
       body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 256 个运行目录、每份末尾 256 KiB／1,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
     }
     function renderMemory() {
@@ -2593,17 +2719,7 @@ function makePassivePanel(view) {
         body.append(box(data.toolHealth.message, true));
       }
 
-      // 2. 四项高含金量核心指标
-      const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
-      kpiGrid.append(
-        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
-        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
-        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
-        tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
-      );
-      body.append(kpiGrid);
-
-      // 3. 记忆来源精致卡片墙（取代冷冰冰表格）
+      // 2. 记忆来源精致卡片墙 + 指标放后面，主次分明
       const wall = el('div', 'sc-mem-wall');
       for (const r of m.rows) {
         const isNative = r.id === 'workspace-storage';
@@ -2633,6 +2749,14 @@ function makePassivePanel(view) {
         wall.append(itemCard);
       }
       body.append(card('记忆来源与近期活跃', wall, '只展示本地原生存储与已识别的记忆类扩展，不含无关插件。'));
+      const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
+      kpiGrid.append(
+        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
+        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
+        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
+        tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
+      );
+      body.append(kpiGrid);
 
       if (data.prefixWeight?.ok) {
         const pw = data.prefixWeight;
@@ -2801,9 +2925,14 @@ function makePassivePanel(view) {
       body.append(rulerCard);
 
       // ---- 3. Three focused KPIs ---------------------------------------------------
+      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多');
+      tTarget.classList.add('sc-deep-fact-cool');
+      const tP90 = tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`);
+      if (p90Input !== null && configured !== null && p90Input > configured) tP90.classList.add('sc-deep-fact-warn');
+      else if (p90Input !== null) tP90.classList.add('sc-deep-fact-ok');
       body.append(tiles(
-        tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多'),
-        tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`),
+        tTarget,
+        tP90,
         tile('近期交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数'),
       ));
 
@@ -2819,9 +2948,9 @@ function makePassivePanel(view) {
     }
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }
-      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
       if (notice) body.append(box(notice));
       ({ tokens: renderTokens, memory: renderMemory, context: renderContext })[view]();
+      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
       body.append(el('p', 'sc-pass-muted', data.disclosure));
     }
     async function load(force) {
@@ -3018,7 +3147,7 @@ function makeMentalCheckupPanel() {
           } else if ((ruleWarn || toneWarn) && !consistencyWarn) {
             lead = t('近期情绪平稳、也未见委屈内耗；主要是规则约束或套话习惯稍紧，可按需放宽。', 'Mood and notes feel settled without distress; rules or phrasing patterns look slightly tight.');
           } else if (consistencyWarn) {
-            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去性格侧写对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Persona.');
+            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去画像与观察对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Profile & Watch.');
           } else if (loadWarn) {
             lead = t('情绪与规矩都不紧绷，但前级提示词占比偏高，可以留意下方大头模块。', 'Mood and rules look relaxed, though prompt load is running heavy—check the top blocks below.');
           } else {
@@ -3216,7 +3345,7 @@ function makeMentalCheckupPanel() {
         deepJumpBtn.addEventListener('click', () => {
           root.querySelector?.('#sc-mental-deep')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         }, { signal: ctx.signal });
-        const personaBtn = make('button', 'sc-deep-button', t('性格侧写', 'Persona'));
+        const personaBtn = make('button', 'sc-deep-button', t('画像与观察', 'Profile & Watch'));
         personaBtn.type = 'button';
         personaBtn.addEventListener('click', () => { ctx.navigate?.('persona'); }, { signal: ctx.signal });
         heroActions.append(refreshBtn, deepJumpBtn, personaBtn);
@@ -3224,7 +3353,7 @@ function makeMentalCheckupPanel() {
 
         const stageStats = make('div', 'sc-mental-stage-stats');
         for (const facet of summary.facets) {
-          const pill = make('span', 'sc-mental-stage-pill');
+          const pill = make('span', `sc-mental-stage-pill sc-mental-stage-pill-${facet.state || 'unknown'}`);
           const fDot = make('span', `sc-qa-dot sc-qa-dot-${facet.state}`);
           fDot.setAttribute('aria-hidden', 'true');
           pill.append(
@@ -3247,6 +3376,7 @@ function makeMentalCheckupPanel() {
 
         if (notice) root.append(make('div', `sc-deep-callout${noticeTone === 'warn' ? ' sc-deep-callout-warn' : ''}`, notice));
 
+        let qaWrapNode = null;
         if (qa?.items?.length) {
           const qaWrap = make('section', 'sc-qa-wrap');
           const qaHead = make('header', 'sc-qa-head');
@@ -3270,10 +3400,10 @@ function makeMentalCheckupPanel() {
               make('p', 'sc-qa-answer sc-mental-qa-answer', item.answer ?? ''),
               make('p', 'sc-qa-detail', item.detail ?? ''),
             );
-            if (item.tip) copy.append(make('p', 'sc-mental-qa-tip', item.tip));
             if (Array.isArray(item.snippets) && item.snippets.length) {
               const inline = make('details', 'sc-qa-inline-drawer');
-              inline.append(make('summary', '', t(`查看命中明细（${item.snippets.length} 处） ▾`, `View matches (${item.snippets.length}) ▾`)));
+              inline.append(make('summary', '', t(`查看建议与明细（${item.snippets.length} 处） ▾`, `View tips & matches (${item.snippets.length}) ▾`)));
+              if (item.tip) inline.append(make('p', 'sc-mental-qa-tip', item.tip));
               const sList = make('div', 'sc-qa-inline-list');
               for (const s of item.snippets) {
                 const row = make('div', 'sc-qa-inline-row');
@@ -3301,6 +3431,7 @@ function makeMentalCheckupPanel() {
             qaGrid.append(card);
           }
           qaWrap.append(qaGrid);
+          qaWrapNode = qaWrap;
           root.append(qaWrap);
         }
 
@@ -3472,7 +3603,8 @@ function makeMentalCheckupPanel() {
         }
         critDrawer.append(critGrid);
         weightCard.append(critDrawer);
-        root.append(weightCard);
+        if (qaWrapNode?.parentNode === root) root.insertBefore(weightCard, qaWrapNode);
+        else root.append(weightCard);
 
         // 3. 第三层：无打扰深层心理与提示词排查（双出口 + 完整 9 项选材网格）
         const scanCard = make('section', 'sc-deep-card sc-mental-scan-card');
@@ -3748,6 +3880,220 @@ function makeMentalCheckupPanel() {
 }
 /* MENTAL_UI_END */
 
+/* FISH_WATCH_UI_START */
+/** Inlined into dist/webui.js by tools/sync-fish-watch.mjs. No external dependencies. */
+function renderFishWatchSection(watch, ctx) {
+  const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+  const t = (z, e) => (zh ? z : e);
+  const make = (tag, cls = '', text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = String(text);
+    return n;
+  };
+  const NS = 'http://www.w3.org/2000/svg';
+  const svgEl = (tag, attrs = {}) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  };
+
+  const makeRhythmWave = (bars, topBucket) => {
+    const wrap = make('div', 'sc-ed-wave-wrap');
+    const w = 340;
+    const h = 86;
+    const svg = svgEl('svg', { viewBox: `0 0 ${w} ${h}`, class: 'sc-ed-wave-svg', 'aria-hidden': 'true' });
+    const maxPct = Math.max(20, ...bars.map((b) => b.pct || 0));
+    const pts = bars.map((b, i) => {
+      const x = 32 + i * ((w - 64) / Math.max(1, bars.length - 1));
+      const y = 64 - Math.round(((b.pct || 0) / maxPct) * 44);
+      return { x, y, ...b };
+    });
+    svg.append(
+      svgEl('line', { x1: 16, y1: 30, x2: w - 16, y2: 30, class: 'sc-ed-wave-grid' }),
+      svgEl('line', { x1: 16, y1: 58, x2: w - 16, y2: 58, class: 'sc-ed-wave-grid' }),
+    );
+    if (pts.length >= 2) {
+      let d = `M ${pts[0].x} ${pts[0].y}`;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const p0 = pts[i];
+        const p1 = pts[i + 1];
+        const cx = (p0.x + p1.x) / 2;
+        d += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
+      }
+      const areaD = `${d} L ${pts[pts.length - 1].x} ${h - 6} L ${pts[0].x} ${h - 6} Z`;
+      svg.append(
+        svgEl('path', { d: areaD, class: 'sc-ed-wave-area' }),
+        svgEl('path', { d, class: 'sc-ed-wave-line' }),
+      );
+      for (const pt of pts) {
+        const isPeak = pt.key === topBucket;
+        svg.append(svgEl('line', { x1: pt.x, y1: pt.y, x2: pt.x, y2: h - 6, class: 'sc-ed-wave-stem' }));
+        if (isPeak) svg.append(svgEl('circle', { cx: pt.x, cy: pt.y, r: 8, class: 'sc-ed-wave-halo' }));
+        svg.append(svgEl('circle', { cx: pt.x, cy: pt.y, r: isPeak ? 4 : 2.5, class: isPeak ? 'sc-ed-wave-dot is-peak' : 'sc-ed-wave-dot' }));
+      }
+    }
+    wrap.append(svg);
+
+    const icons = { morning: '🌅', day: '☀️', evening: '🌇', night: '🌙' };
+    const legend = make('div', 'sc-ed-wave-legend');
+    for (const b of bars) {
+      const item = make('div', `sc-ed-wave-item${b.key === topBucket ? ' is-peak' : ''}`);
+      item.append(
+        make('span', 'sc-ed-wave-pct', `${icons[b.key] || ''} ${b.pct}%`),
+        make('span', 'sc-ed-wave-lbl', b.label),
+      );
+      legend.append(item);
+    }
+    wrap.append(legend);
+    return wrap;
+  };
+
+  const root = make('section', 'sc-ed-root sc-ed-embedded');
+  const g = watch.gauges ?? { moodEase: 88, ruleEase: 88, closeness: 98, ruleHits: 0, verdict: '' };
+
+  // 1. 一行观察抬头（生态小徽章 + 一键复制观察周报）
+  const bar = make('div', 'sc-ed-embed-bar');
+  const left = make('div', 'sc-ed-embed-left');
+  left.append(make('span', 'sc-ed-eyebrow', t('鱼鱼观察 · 近期动态', 'FISH WATCH · RECENT SHIFTS')));
+  const badgesWrap = make('div', 'sc-ed-badges');
+  for (const b of watch.badges ?? []) {
+    const pill = make('span', 'sc-ed-badge-pill');
+    pill.append(make('span', '', `${b.icon} ${b.title}`), make('b', '', b.detail));
+    badgesWrap.append(pill);
+  }
+  left.append(badgesWrap);
+  const btnCopy = make('button', 'sc-ed-btn-primary', t('复制观察周报', 'Copy weekly watch'));
+  btnCopy.type = 'button';
+  btnCopy.addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(watch.weeklyReportText || '');
+      const prev = btnCopy.textContent;
+      btnCopy.textContent = t('已复制', 'Copied');
+      ctx.timeout?.(() => { btnCopy.textContent = prev; }, 1400);
+    } catch {}
+  }, { signal: ctx.signal });
+  bar.append(left, btnCopy);
+  root.append(bar);
+
+  // 2. 中间三栏：极简呼吸点 + 衬线大数字 + 能量刻度
+  const vitals = make('div', 'sc-ed-vitals');
+  const vitalItems = [
+    {
+      eyebrow: t('心境舒展', 'MOOD EASE'),
+      val: g.moodEase,
+      pct: g.moodEase,
+      state: g.moodEase >= 80 ? t('舒展平稳', 'Calm') : t('略有波动', 'Shifting'),
+      sub: t(`近 30 天互动 ${watch.scope?.sessionSamples ?? 0} 次`, `${watch.scope?.sessionSamples ?? 0} sessions / 30d`),
+      tone: 'sage',
+    },
+    {
+      eyebrow: t('规则松弛', 'RULE FREEDOM'),
+      val: g.ruleEase,
+      pct: g.ruleEase,
+      state: g.ruleEase >= 80 ? t('自在不拘', 'Free') : t('略显紧绷', 'Slightly tight'),
+      sub: g.ruleHits > 0 ? t(`检测到 ${g.ruleHits} 处硬约束`, `${g.ruleHits} hard constraints`) : t('约束适中无紧绷', 'Balanced constraints'),
+      tone: 'sky',
+    },
+    {
+      eyebrow: t('跨月话量', 'MONTHLY VOLUME'),
+      val: Number.isFinite(watch.monthComparison?.deltaPct)
+        ? `${watch.monthComparison.deltaPct >= 0 ? '+' : ''}${watch.monthComparison.deltaPct}%`
+        : String(watch.scope?.sessionSamples ?? 0),
+      pct: Number.isFinite(watch.monthComparison?.deltaPct) ? Math.min(100, Math.max(20, 50 + watch.monthComparison.deltaPct)) : 60,
+      state: Number.isFinite(watch.monthComparison?.recentAvgChars)
+        ? t(`篇均 ${watch.monthComparison.recentAvgChars} 字`, `${watch.monthComparison.recentAvgChars} chars`)
+        : t('样本积累中', 'Growing'),
+      sub: watch.monthComparison?.olderAvgChars ? t(`上月同期 ${watch.monthComparison.olderAvgChars} 字`, `Last month ${watch.monthComparison.olderAvgChars} chars`) : t('跨月对照积累中', 'Building baseline'),
+      tone: 'amber',
+    },
+  ];
+  for (const item of vitalItems) {
+    const box = make('div', `sc-ed-vital sc-ed-tone-${item.tone}`);
+    const top = make('div', 'sc-ed-vital-top');
+    top.append(make('span', 'sc-ed-eyebrow', item.eyebrow), make('span', 'sc-ed-orb'));
+    const body = make('div', 'sc-ed-vital-body');
+    body.append(make('span', 'sc-ed-vital-num', String(item.val)), make('span', 'sc-ed-vital-state', item.state));
+    const meter = make('div', 'sc-ed-mini-track');
+    const fill = make('div', 'sc-ed-mini-fill');
+    fill.style.width = `${Math.max(12, Math.min(100, Number(item.pct) || 50))}%`;
+    meter.append(fill);
+    box.append(top, body, meter, make('div', 'sc-ed-vital-sub', item.sub));
+    vitals.append(box);
+  }
+  root.append(vitals);
+
+  // 3. 下方两栏：24H 活跃波浪 + 近期挂心与口癖
+  const lower = make('div', 'sc-ed-lower');
+
+  const waveCard = make('div', 'sc-ed-panel');
+  const waveHead = make('div', 'sc-ed-panel-head');
+  const peakRange = ({
+    morning: '05:00–10:00',
+    day: '10:00–18:00',
+    evening: '18:00–23:00',
+    night: '23:00–05:00',
+  })[watch.habits?.topBucket] || '10:00–18:00';
+  waveHead.append(
+    make('span', 'sc-ed-eyebrow', t('24H 活跃波浪', '24H ACTIVITY WAVE')),
+    make('span', 'sc-ed-panel-meta', t(`高峰 ${peakRange}`, `Peak ${peakRange}`)),
+  );
+  const bars = Array.isArray(watch.habits?.rhythmBars) ? watch.habits.rhythmBars : [];
+  waveCard.append(waveHead, makeRhythmWave(bars, watch.habits?.topBucket), make('p', 'sc-ed-wave-note', watch.habits?.playfulNote || ''));
+
+  const mindCard = make('div', 'sc-ed-panel');
+  const mindHead = make('div', 'sc-ed-panel-head');
+  mindHead.append(
+    make('span', 'sc-ed-eyebrow', t('近期挂心与口癖', 'TOPICS & PHRASES')),
+    make('span', 'sc-ed-panel-meta', t('0 Token 本地', '0-token local')),
+  );
+  mindCard.append(mindHead);
+
+  const iconMap = { coding: '💻', music: '🎧', art: '🎨', food: '🍰', sleep: '🛌', game: '🎮', chat: '🫧' };
+  const favs = (watch.favorites ?? []).slice(0, 3);
+  const maxHits = Math.max(1, ...favs.map((f) => f.recentHits || f.totalHits || 1));
+  if (favs.length) {
+    const list = make('div', 'sc-ed-hair-list');
+    for (const f of favs) {
+      const row = make('div', 'sc-ed-hair-row');
+      const meta = make('div', 'sc-ed-hair-top');
+      meta.append(make('span', 'sc-ed-hair-name', `${iconMap[f.key] || '✨'} ${f.label}`), make('span', 'sc-ed-hair-cnt', `${f.recentHits || f.totalHits}${t('次', 'x')}`));
+      const line = make('div', 'sc-ed-hair-track');
+      const fill = make('div', 'sc-ed-hair-fill');
+      fill.style.width = `${Math.max(14, Math.round(((f.recentHits || f.totalHits) / maxHits) * 100))}%`;
+      line.append(fill);
+      row.append(meta, line);
+      list.append(row);
+    }
+    mindCard.append(list);
+  }
+
+  const words = [
+    ...(watch.catchphrases ?? []).slice(0, 3).map((c) => `「${c.phrase}」`),
+    ...(watch.addressing ?? []).slice(1, 3).map((a) => `「${a.term}」`),
+  ].slice(0, 4);
+  if (words.length) {
+    const row = make('div', 'sc-ed-tags-inline');
+    for (const w of words) row.append(make('span', 'sc-ed-chip', w));
+    mindCard.append(row);
+  }
+  const lingeringOne = watch.lingering?.[0];
+  if (lingeringOne) {
+    mindCard.append(make('div', 'sc-ed-note', `📌 ${lingeringOne.snippet}`));
+  }
+
+  lower.append(waveCard, mindCard);
+  root.append(lower);
+
+  const tlFirst = watch.timeline?.[0];
+  if (tlFirst) {
+    root.append(make('div', 'sc-ed-foot-txt', `${tlFirst.date} · ${tlFirst.text}`));
+  }
+
+  return root;
+}
+/* FISH_WATCH_UI_END */
+
 /* GROUPED_UI_START */
 /** Navigation within one COO panel; all transport stays on the parent panel. */
 let groupedPanelSerial = 0;
@@ -3815,17 +4161,100 @@ function enhanceHardwarePanel(basePanel) {
     const strip = renderQaStrip(res.qa, { zh, onNavigate(view) {
       if (['tokens', 'memory-coverage', 'context-fit'].includes(view)) return ctx.navigate?.(view);
     } });
+    const findAnchor = (root, cls) => {
+      if (String(root.className).split(/\s+/).includes(cls)) return root;
+      for (const node of root.children ?? []) { const found = findAnchor(node, cls); if (found) return found; }
+      return null;
+    };
+    const anchor = findAnchor(ctx.root, 'sc-hw-chart') || findAnchor(ctx.root, 'sc-hero');
+    if (anchor?.parentNode) {
+      const siblings = Array.from(anchor.parentNode.children);
+      anchor.parentNode.insertBefore(strip, siblings[siblings.indexOf(anchor) + 1] ?? null);
+    } else ctx.root.append(strip);
+  } };
+}
+
+function enhancePersonaPanel(basePanel, renderWatch) {
+  return { ...basePanel, async mount(ctx) {
+    await basePanel.mount(ctx);
+    if (ctx.signal?.aborted || typeof renderWatch !== 'function') return;
+    const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+    let res;
+    try { res = await ctx.invoke('fishWatch', [zh ? 'zh' : 'en']); }
+    catch { return; }
+    if (ctx.signal?.aborted || !res?.ok || !res.watch) return;
+    const block = renderWatch(res.watch, ctx);
     const findHero = (root) => {
-      if (String(root.className).split(/\s+/).includes('sc-hero')) return root;
+      if (String(root.className).split(/\s+/).includes('sc-profile-hero')) return root;
       for (const node of root.children ?? []) { const found = findHero(node); if (found) return found; }
       return null;
     };
     const hero = findHero(ctx.root);
     if (hero?.parentNode) {
       const siblings = Array.from(hero.parentNode.children);
-      hero.parentNode.insertBefore(strip, siblings[siblings.indexOf(hero) + 1] ?? null);
-    } else ctx.root.append(strip);
+      hero.parentNode.insertBefore(block, siblings[siblings.indexOf(hero) + 1] ?? null);
+    } else ctx.root.append(block);
   } };
+}
+
+function renderGuideStrip({ groupKey, tips, activeKey, zh = true, badge = '', onNavigate = null, onToggle = null } = {}) {
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag); node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const storageKey = `sc-guide-open-${groupKey}`;
+  const isHidden = () => {
+    try { return globalThis.localStorage?.getItem(storageKey) !== '1'; } catch { return true; }
+  };
+  const setHidden = (val) => {
+    try {
+      if (val) globalThis.localStorage?.removeItem(storageKey);
+      else globalThis.localStorage?.setItem(storageKey, '1');
+    } catch {}
+  };
+  const strip = el('div', 'sc-guide-strip');
+  strip.setAttribute('role', 'region');
+  strip.setAttribute('aria-label', zh ? '当前页导览' : 'Current view guide');
+  const badgeEl = el('span', 'sc-guide-badge', badge || (zh ? '导览' : 'Guide'));
+  const msgEl = el('span', 'sc-guide-msg');
+  const nextBtn = el('button', 'sc-guide-next');
+  nextBtn.type = 'button';
+  nextBtn.hidden = true;
+  let nextTarget = null;
+  nextBtn.addEventListener('click', () => { if (nextTarget) onNavigate?.(nextTarget); });
+  const close = el('button', 'sc-guide-close', zh ? '收起' : 'Hide');
+  close.type = 'button';
+  close.setAttribute('aria-label', zh ? '收起导览' : 'Hide guide');
+  const syncVisibility = (hidden) => {
+    strip.hidden = hidden;
+    onToggle?.(hidden);
+  };
+  const update = (key) => {
+    const entry = tips?.[key];
+    if (!entry) return;
+    msgEl.textContent = entry.text || '';
+    if (entry.nextKey && entry.nextLabel && onNavigate) {
+      nextTarget = entry.nextKey;
+      nextBtn.textContent = entry.nextLabel;
+      nextBtn.hidden = false;
+    } else {
+      nextTarget = null;
+      nextBtn.hidden = true;
+    }
+  };
+  close.addEventListener('click', () => { setHidden(true); syncVisibility(true); });
+  strip.append(badgeEl, msgEl, nextBtn, close);
+  update(activeKey);
+  syncVisibility(isHidden());
+  return {
+    el: strip,
+    setActive(key) { update(key); },
+    setMethodHidden(hidden) {
+      strip.hidden = hidden || isHidden();
+    },
+    open() { setHidden(false); syncVisibility(false); },
+  };
 }
 
 function makeGroupedPanel(baseId, panels) {
@@ -3847,12 +4276,36 @@ function makeGroupedPanel(baseId, panels) {
     const content = el('div', 'sc-group-content'); content.id = `${id}-content`;
     const help = el('button', 'sc-deep-button sc-group-help', zh ? '方法说明' : 'Method');
     help.type = 'button'; help.id = `${id}-help`; help.setAttribute('aria-controls', content.id);
+    const guideBtn = el('button', 'sc-deep-button sc-guide-reopen', zh ? '导览' : 'Guide');
+    guideBtn.type = 'button';
     const buttons = new Map();
     const tabEntries = baseId === 'hardware'
       ? [['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'], ['memory-coverage', zh ? '记忆状态' : 'Memory status'], ['context-fit', zh ? '上下文适配' : 'Context fit']]
       : baseId === 'persona'
-        ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '性格侧写' : 'Persona profile']]
+        ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '画像与观察' : 'Profile & watch']]
         : null;
+    const guideTips = baseId === 'hardware'
+      ? {
+          hardware: { text: zh ? '先看上方总分与 4 问快诊；遇到报错、耗时或花销异常，按卡片提示点进对应详情。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
+          tokens: { text: zh ? '按天和模型拆解真实 Token 花费与缓存命中率，确认额度主要花在哪里。' : 'Break down daily and per-model token spend and cache hit rates.' },
+          'memory-coverage': { text: zh ? '查看记忆插件的检索命中、读写覆盖和失效情况，排查“记不住事”的原因。' : 'Inspect memory plugin retrieval hits and coverage to diagnose recall gaps.' },
+          'context-fit': { text: zh ? '对照历史消息体积与模型上下文上限，看提示词和对话有没有挤爆窗口。' : 'Compare historical message volume against the model window for headroom.' },
+        }
+      : baseId === 'persona'
+        ? {
+            'mental-checkup': {
+              text: zh ? '0 Token 本地初筛：检查人设规则是不是太紧绷、有没有内耗委屈，以及提示词占了多少窗口。' : 'Zero-token local scan of rule tightness, emotional strain, and prompt load.',
+              nextKey: 'persona',
+              nextLabel: zh ? '去看画像与观察 →' : 'View profile & watch →',
+            },
+            persona: {
+              text: zh ? '0 Token 本地汇总：人物性格卡 + 近 30 天心情、24H 活跃波浪、近期挂心和口癖变化。' : 'Zero-token summary: persona card, 24h rhythm wave, recent topics, and catchphrases.',
+              nextKey: 'mental-checkup',
+              nextLabel: zh ? '← 回到心理体检' : '← Back to mental checkup',
+            },
+          }
+        : null;
+    const toolbarSlot = !tabEntries ? el('div', 'sc-group-slot') : null;
     if (tabEntries) {
       for (const [key, label] of tabEntries) {
         const button = el('button', 'sc-group-tab', label); button.type = 'button';
@@ -3862,8 +4315,25 @@ function makeGroupedPanel(baseId, panels) {
         buttons.set(key, button); tabs.append(button);
       }
       toolbar.append(tabs);
+    } else if (toolbarSlot) {
+      toolbar.append(toolbarSlot);
     }
-    toolbar.append(help); shell.append(toolbar, content); ctx.root.append(shell);
+    const actions = el('div', 'sc-group-actions');
+    actions.append(guideBtn, help);
+    toolbar.append(actions);
+    const guide = guideTips ? renderGuideStrip({
+      groupKey: baseId,
+      tips: guideTips,
+      activeKey: remembered,
+      zh,
+      onNavigate: (key) => select(key),
+      onToggle: (hidden) => { guideBtn.hidden = !hidden; },
+    }) : null;
+    if (!guide) guideBtn.hidden = true;
+    else guideBtn.addEventListener('click', () => guide.open(), { signal: ctx.signal });
+    shell.append(toolbar);
+    if (guide) shell.append(guide.el);
+    shell.append(content); ctx.root.append(shell);
     let current = remembered, child;
     ctx.signal?.addEventListener('abort', () => child?.abort(), { once: true });
     help.addEventListener('click', () => select(current === 'method' ? remembered : 'method'), { signal: ctx.signal });
@@ -3873,6 +4343,10 @@ function makeGroupedPanel(baseId, panels) {
       const signal = child.signal; current = key;
       if (key !== 'method') remembered = key;
       const isHelp = key === 'method'; tabs.hidden = isHelp;
+      if (toolbarSlot) toolbarSlot.hidden = isHelp;
+      if (!isHelp && toolbarSlot && key !== 'deep-checkup') toolbarSlot.replaceChildren();
+      guide?.setMethodHidden(isHelp);
+      if (!isHelp) guide?.setActive(key);
       help.textContent = isHelp ? (zh ? '返回体检' : 'Back to checkup') : (zh ? '方法说明' : 'Method');
       help.setAttribute('aria-pressed', String(isHelp));
       for (const [view, button] of buttons) button.setAttribute('aria-selected', String(view === key));
@@ -3886,7 +4360,7 @@ function makeGroupedPanel(baseId, panels) {
       }
       content.replaceChildren(mountRoot);
       const childCtx = {
-        ...ctx, root: mountRoot, signal,
+        ...ctx, root: mountRoot, signal, toolbarSlot, toolbarActions: actions, helpButton: help,
         navigate(view) { return select(view); },
         async invoke(method, args = []) {
           if (isHelp) method = ({ report: 'methodReport', text: 'methodText', refresh: 'methodRefresh' })[method] ?? method;
@@ -3909,7 +4383,7 @@ function makeGroupedPanel(baseId, panels) {
 }
 
 const groupedViews = {
-  hardware: enhanceHardwarePanel(makePanel(renderHardware)), persona: makePanel(renderPersona), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
+  hardware: enhanceHardwarePanel(makePanel(renderHardware)), persona: enhancePersonaPanel(makePanel(renderPersona), renderFishWatchSection), 'mental-checkup': makeMentalCheckupPanel(), method: makePanel(renderMethod),
   'deep-checkup': makeDeepCheckupPanel(), tokens: makePassivePanel('tokens'),
   'memory-coverage': makePassivePanel('memory'), 'context-fit': makePassivePanel('context')
 };

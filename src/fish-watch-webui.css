@@ -1,0 +1,164 @@
+/* FISH_WATCH_STYLE_START */
+.sc-ed-root {
+  --sc-ed-sage: light-dark(#2c7a62, #78bfa3);
+  --sc-ed-sky: light-dark(#2d6491, #84b4db);
+  --sc-ed-amber: light-dark(#9e6228, #d9aa73);
+  --sc-ed-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  display: flex; flex-direction: column; gap: 12px; max-width: 900px;
+}
+.sc-ed-embedded { margin: 14px 0 18px; max-width: none; }
+.sc-ed-embed-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.sc-ed-embed-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* 1. 横屏封面人物卡：左侧 Q 版插画放大到 ~58%，右侧紧致收束不留死灰空地 */
+.sc-ed-hero {
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr) !important;
+  border-radius: 18px; min-height: 248px; overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--sc-line) 75%, transparent);
+}
+.sc-ed-portrait { width: 108% !important; }
+.sc-ed-hero-text {
+  display: flex !important; flex-direction: column; justify-content: center; gap: 9px;
+  padding: 20px 24px 20px 54px !important;
+}
+.sc-ed-eyebrow-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sc-ed-eyebrow {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--sc-dim);
+}
+.sc-ed-actions { display: flex; gap: 6px; }
+.sc-ed-btn-ghost, .sc-ed-btn-primary {
+  font-size: 12px; padding: 4px 11px; border-radius: 999px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--sc-line) 85%, transparent);
+  background: color-mix(in srgb, var(--sc-bg) 55%, transparent); color: var(--sc-fg);
+}
+.sc-ed-btn-primary {
+  border-color: color-mix(in srgb, var(--sc-ed-sage) 55%, transparent);
+  background: color-mix(in srgb, var(--sc-ed-sage) 16%, transparent);
+  color: var(--sc-ed-sage); font-weight: 600;
+}
+.sc-ed-hero-title {
+  margin: 0; font-family: var(--sc-ed-serif); font-size: 25px; font-weight: 700; letter-spacing: -0.01em;
+  color: var(--sc-fg); line-height: 1.25;
+}
+.sc-ed-hero-verdict {
+  margin: 0; font-size: 13px; color: var(--sc-dim); line-height: 1.5;
+}
+.sc-ed-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.sc-ed-badge-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; padding: 3px 9px; border-radius: 999px;
+  background: color-mix(in srgb, var(--sc-bg) 68%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sc-line) 75%, transparent);
+  color: var(--sc-fg);
+}
+.sc-ed-badge-pill b { color: var(--sc-ed-sage); font-weight: 600; }
+
+.sc-ed-hero-focus {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  margin-top: 2px; padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--sc-line) 55%, transparent);
+}
+.sc-ed-big-stat { display: flex; align-items: baseline; gap: 8px; }
+.sc-ed-big-num {
+  font-family: var(--sc-ed-serif); font-size: 38px; font-weight: 400; line-height: 0.95; letter-spacing: -0.02em;
+  color: var(--sc-fg); font-variant-numeric: tabular-nums;
+}
+.sc-ed-big-unit { font-size: 12px; color: var(--sc-dim); }
+.sc-ed-addr-chip { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+.sc-ed-addr-lbl { font-size: 11px; color: var(--sc-dim); }
+.sc-ed-addr-val { font-size: 13.5px; font-weight: 600; color: var(--sc-ed-amber); }
+
+/* 2. 中间三列：轻体衬线数字 + 迷你能量刻度 + 统计副标题 */
+.sc-ed-vitals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.sc-ed-vital {
+  padding: 14px 16px; border-radius: 16px;
+  background: var(--sc-bg-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-line) 65%, transparent);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.sc-ed-vital-top { display: flex; align-items: center; justify-content: space-between; }
+.sc-ed-orb {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--sc-ed-sage);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--sc-ed-sage) 55%, transparent);
+}
+.sc-ed-tone-sky .sc-ed-orb { background: var(--sc-ed-sky); box-shadow: 0 0 10px color-mix(in srgb, var(--sc-ed-sky) 55%, transparent); }
+.sc-ed-tone-amber .sc-ed-orb { background: var(--sc-ed-amber); box-shadow: 0 0 10px color-mix(in srgb, var(--sc-ed-amber) 55%, transparent); }
+.sc-ed-vital-body { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.sc-ed-vital-num {
+  font-family: var(--sc-ed-serif); font-size: 30px; font-weight: 400; line-height: 1;
+  color: var(--sc-fg); font-variant-numeric: tabular-nums;
+}
+.sc-ed-vital-state { font-size: 12.5px; color: var(--sc-fg); font-weight: 500; }
+.sc-ed-mini-track { height: 3px; border-radius: 999px; background: color-mix(in srgb, var(--sc-line) 45%, transparent); overflow: hidden; }
+.sc-ed-mini-fill { height: 100%; border-radius: 999px; background: var(--sc-ed-sage); }
+.sc-ed-tone-sky .sc-ed-mini-fill { background: var(--sc-ed-sky); }
+.sc-ed-tone-amber .sc-ed-mini-fill { background: var(--sc-ed-amber); }
+.sc-ed-vital-sub { font-size: 11.5px; color: var(--sc-dim); }
+
+/* 3. 下方两栏：2px 有机波浪曲线（含参考网格+纵线+趣味批注）+ 带图标兴趣条 */
+.sc-ed-lower { display: grid; grid-template-columns: 1fr 1.12fr; gap: 12px; }
+.sc-ed-panel {
+  padding: 16px 18px; border-radius: 16px;
+  background: var(--sc-bg-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-line) 65%, transparent);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.sc-ed-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sc-ed-panel-meta { font-size: 12px; color: var(--sc-dim); }
+
+.sc-ed-wave-wrap { display: flex; flex-direction: column; gap: 8px; }
+.sc-ed-wave-svg { width: 100%; height: 86px; display: block; }
+.sc-ed-wave-grid { stroke: color-mix(in srgb, var(--sc-line) 45%, transparent); stroke-width: 1; stroke-dasharray: 3 3; }
+.sc-ed-wave-stem { stroke: color-mix(in srgb, var(--sc-ed-sage) 28%, transparent); stroke-width: 1; }
+.sc-ed-wave-area { fill: color-mix(in srgb, var(--sc-ed-sage) 13%, transparent); }
+.sc-ed-wave-line { fill: none; stroke: var(--sc-ed-sage); stroke-width: 2; stroke-linecap: round; }
+.sc-ed-wave-halo { fill: color-mix(in srgb, var(--sc-ed-sage) 24%, transparent); }
+.sc-ed-wave-dot { fill: var(--sc-bg-soft); stroke: var(--sc-ed-sage); stroke-width: 1.6; }
+.sc-ed-wave-dot.is-peak { fill: var(--sc-ed-sage); }
+.sc-ed-wave-legend { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; }
+.sc-ed-wave-item { display: flex; flex-direction: column; gap: 2px; }
+.sc-ed-wave-pct { font-size: 13px; font-weight: 500; color: var(--sc-fg); font-variant-numeric: tabular-nums; }
+.sc-ed-wave-item.is-peak .sc-ed-wave-pct { color: var(--sc-ed-sage); font-weight: 700; }
+.sc-ed-wave-lbl { font-size: 11px; color: var(--sc-dim); }
+.sc-ed-wave-note { margin: 0; font-size: 12.5px; color: var(--sc-dim); line-height: 1.45; }
+
+.sc-ed-hair-list { display: flex; flex-direction: column; gap: 10px; }
+.sc-ed-hair-row { display: flex; flex-direction: column; gap: 5px; }
+.sc-ed-hair-top { display: flex; justify-content: space-between; font-size: 13px; color: var(--sc-fg); }
+.sc-ed-hair-cnt { font-size: 12px; color: var(--sc-dim); font-variant-numeric: tabular-nums; }
+.sc-ed-hair-track { height: 2.5px; border-radius: 999px; background: color-mix(in srgb, var(--sc-line) 50%, transparent); overflow: hidden; }
+.sc-ed-hair-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--sc-ed-sky), var(--sc-ed-sage)); }
+
+.sc-ed-tags-inline { display: flex; flex-wrap: wrap; gap: 6px; }
+.sc-ed-chip {
+  font-size: 12px; padding: 2px 10px; border-radius: 999px;
+  background: var(--sc-bg); color: var(--sc-fg);
+  border: 1px solid color-mix(in srgb, var(--sc-line) 65%, transparent);
+}
+.sc-ed-note {
+  font-size: 12.5px; color: var(--sc-dim); line-height: 1.5;
+  padding: 6px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--sc-bg) 70%, transparent);
+  border-left: 2px solid color-mix(in srgb, var(--sc-ed-amber) 65%, transparent);
+}
+
+.sc-ed-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 2px 4px; }
+.sc-ed-foot-txt { font-size: 12px; color: var(--sc-dim); }
+.sc-ed-link { border: 0; background: none; padding: 0; cursor: pointer; font-size: 12.5px; color: var(--sc-ed-sage); font-weight: 600; }
+
+.sc-ed-whale-art { width: 150px; height: 150px; }
+.sc-ed-whale-halo { fill: color-mix(in srgb, var(--sc-ed-sage) 10%, transparent); }
+.sc-ed-whale-body { fill: color-mix(in srgb, var(--sc-ed-sky) 24%, var(--sc-bg-soft)); stroke: var(--sc-ed-sky); stroke-width: 2; }
+.sc-ed-whale-tail { fill: none; stroke: var(--sc-ed-sky); stroke-width: 2; stroke-linecap: round; }
+.sc-ed-whale-eye { fill: var(--sc-fg); }
+.sc-ed-whale-smile { fill: none; stroke: var(--sc-fg); stroke-width: 1.8; stroke-linecap: round; }
+
+@media (max-width: 760px) {
+  .sc-ed-hero { grid-template-columns: minmax(0, 1fr) !important; }
+  .sc-ed-vitals, .sc-ed-lower { grid-template-columns: 1fr; }
+}
+/* FISH_WATCH_STYLE_END */

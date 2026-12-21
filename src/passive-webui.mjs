@@ -15,9 +15,10 @@ export function makePassivePanel(view) {
       return `${p.toFixed(1)}%`;
     };
     const root = el('div', 'sc-deep-root sc-pass-root'); ctx.root.append(root);
+    const body = el('div');
     const head = el('header', 'sc-pass-head'); const lead = el('div'); lead.append(el('h2', '', titles[view]), el('p', '', '日常被动诊断 · 本地只读 · 不额外调用模型'));
-    const actions = el('div', 'sc-pass-actions'); head.append(lead, actions); root.append(head);
-    const body = el('div'); root.append(body); let data = null, busy = false, notice = '';
+    const actions = el('div', 'sc-pass-actions'); head.append(lead, actions);
+    root.append(body, head); let data = null, busy = false, notice = '';
     const button = (text, fn) => { const b = el('button', 'sc-deep-button', text); b.type = 'button'; b.addEventListener('click', fn, { signal: ctx.signal }); return b; };
     const box = (text, warn = false) => el('p', `sc-deep-callout${warn ? ' sc-deep-callout-warn' : ''}`, text);
     const card = (title, content, help = '') => { const n = el('section', 'sc-deep-card'); n.append(el('h3', '', title)); if (help) n.append(el('p', 'sc-pass-muted', help)); n.append(content); return n; };
@@ -41,19 +42,51 @@ export function makePassivePanel(view) {
     };
     function renderTokens() {
       const u = data.usage, a = data.activity;
-      body.append(box(u.summary, u.complete < u.requests || u.state !== 'ready'));
-      body.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
+      const tokOk = u.state === 'ready' && u.complete === u.requests && u.requests > 0;
+      const tokTone = !u.requests ? 'unknown' : tokOk ? 'ok' : 'warn';
+      const tokBadge = !u.requests ? '暂无样本' : tokOk ? '计量完整' : '部分缺报';
+      const tokHero = el('section', `sc-ctx-hero sc-ctx-hero-${tokTone}`);
+      const tokTop = el('div', 'sc-ctx-hero-top');
+      const tokTitle = el('div', 'sc-ctx-hero-title');
+      tokTitle.append(
+        el('span', `sc-pass-pill sc-pass-pill-${tokTone === 'ok' ? 'ok' : tokTone === 'warn' ? 'warn' : 'muted'}`, tokBadge),
+        el('h3', '', `Token 消耗总览${u.days?.length ? ` · 近 ${u.days.length} 天` : ''}`),
+      );
+      const tokFig = el('div', 'sc-ctx-hero-figure');
+      const totalTok = u.inputKnown + u.outputKnown ? token(u.knownTotal) : { text: '未知', title: null };
+      const tokFigVal = el('strong', '', totalTok.text);
+      if (totalTok.title) tokFigVal.title = totalTok.title;
+      tokFig.append(
+        tokFigVal,
+        el('small', '', `已知合计（${format(u.complete)}/${format(u.requests)} 条完整计量）`),
+      );
+      tokTop.append(tokTitle, tokFig);
+      const tokChips = el('div', 'sc-mem-chips');
+      const cacheTone = !Number.isFinite(u.cacheRate) ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : u.cacheRate < 0.4 ? ' sc-chip-warn' : ' sc-chip-cool';
+      tokChips.append(
+        el('span', 'sc-deep-chip sc-chip-cool', `输入 ${u.inputKnown ? token(u.input).text : '未知'}`),
+        el('span', 'sc-deep-chip sc-chip-ok', `输出 ${u.outputKnown ? token(u.output).text : '未知'}`),
+        el('span', `sc-deep-chip${cacheTone}`, `配对缓存命中 ${percent(u.cacheRate)}`),
+        el('span', 'sc-deep-chip', `用量记录 ${format(u.requests)} 条`),
+      );
+      tokHero.append(tokTop, tokChips, el('p', 'sc-ctx-hero-desc', u.summary));
+      body.append(tokHero);
+      const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`));
+      const detailDrawer = el('details', 'sc-deep-card sc-ctx-drawer');
+      detailDrawer.append(el('summary', '', '查看明细指标（已知输入／输出／缓存／失败量）'));
+      const detailBody = el('div', 'sc-ctx-drawer-body');
+      detailBody.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
         tile('已知输出', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条已回报`),
         tile('已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入 + 输出；缺报部分未计入'),
         tile('用量记录', format(u.requests), `完整计量 ${format(u.complete)} 条`),
         tile('配对样本缓存命中', percent(u.cacheRate), `${u.cacheKnown}/${u.requests} 条可计算；缓存包含在输入中`),
         tile('失败／取消／丢弃的已知量', u.requests ? token(u.failedKnown) : '未知', '计入总量；未上报用途与状态不猜测')));
-      const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`)); body.append(charts);
-      body.append(card('缓存与输出计量', tiles(
+      detailBody.append(card('缓存与输出计量', tiles(
         tile('配对样本缓存输入', u.cacheKnown ? token(u.cached) : '未知', '已包含在输入量中'),
         tile('配对样本未缓存输入', token(u.uncachedPaired), '仅输入与缓存都回报的样本'),
         tile('已知推理 Token', u.reasoningKnown ? token(u.reasoning) : '未知', '通常属于输出，不重复加总'),
       )));
+      detailDrawer.append(detailBody);
       const fallbackLabels = {
         qqbot: 'QQ 群聊', terrarium: '生态缸', ego: 'Ego 浏览器', socialmedia: '小鲸鱼爱冲浪',
         'self-checkup': '体检报告', parlor: '客厅', starpost: '星邮', feast: '鱼的每一天',
@@ -118,6 +151,7 @@ export function makePassivePanel(view) {
       });
       pluginBody.append(table(['插件', '消耗占比', '消耗量', '调用次数'], pluginRows));
       body.append(card('各插件消耗排行', pluginBody, 'Coo 账单未按插件拆分；有独立上报时优先显示实报 Token，其余按工具回执体量估算带入 Token。'));
+      body.append(charts, detailDrawer);
       body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 256 个运行目录、每份末尾 256 KiB／1,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
     }
     function renderMemory() {
@@ -158,17 +192,7 @@ export function makePassivePanel(view) {
         body.append(box(data.toolHealth.message, true));
       }
 
-      // 2. 四项高含金量核心指标
-      const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
-      kpiGrid.append(
-        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
-        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
-        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
-        tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
-      );
-      body.append(kpiGrid);
-
-      // 3. 记忆来源精致卡片墙（取代冷冰冰表格）
+      // 2. 记忆来源精致卡片墙 + 指标放后面，主次分明
       const wall = el('div', 'sc-mem-wall');
       for (const r of m.rows) {
         const isNative = r.id === 'workspace-storage';
@@ -198,6 +222,14 @@ export function makePassivePanel(view) {
         wall.append(itemCard);
       }
       body.append(card('记忆来源与近期活跃', wall, '只展示本地原生存储与已识别的记忆类扩展，不含无关插件。'));
+      const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
+      kpiGrid.append(
+        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
+        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
+        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
+        tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
+      );
+      body.append(kpiGrid);
 
       if (data.prefixWeight?.ok) {
         const pw = data.prefixWeight;
@@ -366,9 +398,14 @@ export function makePassivePanel(view) {
       body.append(rulerCard);
 
       // ---- 3. Three focused KPIs ---------------------------------------------------
+      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多');
+      tTarget.classList.add('sc-deep-fact-cool');
+      const tP90 = tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`);
+      if (p90Input !== null && configured !== null && p90Input > configured) tP90.classList.add('sc-deep-fact-warn');
+      else if (p90Input !== null) tP90.classList.add('sc-deep-fact-ok');
       body.append(tiles(
-        tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多'),
-        tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`),
+        tTarget,
+        tP90,
         tile('近期交接笔记', c.handoffSource === 'ready' ? format(c.handoffs) : '来源不可用', c.handoffLimited ? '至少达到 30 份采样上限' : '笔记数不等于完整交接次数'),
       ));
 
@@ -384,9 +421,9 @@ export function makePassivePanel(view) {
     }
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }
-      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
       if (notice) body.append(box(notice));
       ({ tokens: renderTokens, memory: renderMemory, context: renderContext })[view]();
+      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
       body.append(el('p', 'sc-pass-muted', data.disclosure));
     }
     async function load(force) {

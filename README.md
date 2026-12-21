@@ -34,7 +34,7 @@
 ## 安装方式
 
 - **扩展市场（推荐）**：在 Coopanion 打开「高级模式 → World 扩展 → 扩展市场」，搜索 **鱼鱼体检** 直接安装启用。
-- **手动安装**：从 GitHub Releases 下载 `cortico-world-self-checkup-1.4.0.tgz`，解压后在 Coopanion 选择「手动安装 → 从本机目录安装」。
+- **手动安装**：从 GitHub Releases 下载 `cortico-world-self-checkup-1.5.0.tgz`，解压后在 Coopanion 选择「手动安装 → 从本机目录安装」。
 
 ## 数据与隐私
 

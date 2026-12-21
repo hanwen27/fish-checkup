@@ -102,8 +102,8 @@ export function redactSensitiveText(text, lang = 'zh') {
     .replace(/\bsk-[A-Za-z0-9_-]*(?:\.{3,}|…+)?/gi, replacement)
     .replace(/\b(?:ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{12,})\b/g, replacement)
     .replace(/^(\s*(?:export\s+)?[A-Za-z0-9_-]*(?:API[_-]KEY|SECRET[_-]KEY|ACCESS[_-]KEY|SECRET|TOKEN|PASSWORD|COOKIE))(\s*=\s*)[^\r\n]*/gim, `$1$2${replacement}`)
-    .replace(/\b([A-Za-z0-9_-]*(?:API[_-]KEY|SECRET[_-]KEY|ACCESS[_-]KEY|SECRET|TOKEN|PASSWORD|COOKIE))(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n,;]+)/gi, `$1$2${replacement}`)
-    .replace(/((?:密钥|令牌|密码|私钥))([ \t]*[:：][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n，；,;]+)/g, `$1$2${replacement}`)
+    .replace(/(["']?)\b([A-Za-z0-9_-]*(?:API[_-]?KEY|SECRET[_-]?KEY|ACCESS[_-]?KEY|SECRET|TOKEN|PASSWORD|COOKIE)[A-Za-z0-9_-]*)\1(\s*[:=]\s*)(?!\[(?:已脱敏|redacted)\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n,;}\]]+)/gi, `$1$2$1$3${replacement}`)
+    .replace(/(["']?)((?:密钥|令牌|密码|私钥))\1([ \t]*[:：][ \t]*)(?!\[(?:已脱敏|redacted)\])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n，；,;}\]]+)/g, `$1$2$1$3${replacement}`)
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, replacement)
     .replace(/(^|\D)1[3-9]\d{9}(?=\D|$)/g, `$1${replacement}`);
 }
@@ -411,7 +411,7 @@ export function buildWellbeingQa({
   };
   const item = (id, status, question, answer, detail, targetView = null, snippets = [], tip = '') => ({
     id, status, question, answer, detail, targetView,
-    targetLabel: targetView ? text('去性格侧写看详情 →', 'View persona profile →') : null,
+    targetLabel: targetView ? text('去画像与观察看详情 →', 'View profile & watch →') : null,
     ...(tip ? { tip } : {}),
     ...(snippets.length ? { snippets } : {}),
   });

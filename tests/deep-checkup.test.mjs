@@ -325,3 +325,21 @@ test('deepMemoryScope excludes self-checkup itself and deepReportText avoids dup
   const matches = txt.match(/本轮覆盖 /g) ?? [];
   assert.equal(matches.length, 1);
 });
+
+test('unsettled usage on an earlier case survives subsequent metered calls and blocks next preflight', async () => {
+  let step = 0;
+  const { engine } = fixture({
+    async execute() {
+      step += 1;
+      if (step === 1) return { ok: true, text: '{"items":[]}' };
+      return { ok: true, text: '{"items":[]}', inputTokens: 20, outputTokens: 10, costCny: 0 };
+    },
+  });
+  launch(engine, { groups: ['working-memory'] });
+  await engine.task;
+  assert.equal(engine.run.usage.complete, false);
+  assert.ok(engine.run.unsettled);
+  const nextPreflight = engine.preflight({ groups: ['working-memory'] });
+  assert.equal(nextPreflight.ready, false);
+  assert.ok(nextPreflight.blockers.includes('previous-usage-unsettled'));
+});

@@ -64,17 +64,100 @@ export function enhanceHardwarePanel(basePanel) {
     const strip = renderQaStrip(res.qa, { zh, onNavigate(view) {
       if (['tokens', 'memory-coverage', 'context-fit'].includes(view)) return ctx.navigate?.(view);
     } });
+    const findAnchor = (root, cls) => {
+      if (String(root.className).split(/\s+/).includes(cls)) return root;
+      for (const node of root.children ?? []) { const found = findAnchor(node, cls); if (found) return found; }
+      return null;
+    };
+    const anchor = findAnchor(ctx.root, 'sc-hw-chart') || findAnchor(ctx.root, 'sc-hero');
+    if (anchor?.parentNode) {
+      const siblings = Array.from(anchor.parentNode.children);
+      anchor.parentNode.insertBefore(strip, siblings[siblings.indexOf(anchor) + 1] ?? null);
+    } else ctx.root.append(strip);
+  } };
+}
+
+export function enhancePersonaPanel(basePanel, renderWatch) {
+  return { ...basePanel, async mount(ctx) {
+    await basePanel.mount(ctx);
+    if (ctx.signal?.aborted || typeof renderWatch !== 'function') return;
+    const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+    let res;
+    try { res = await ctx.invoke('fishWatch', [zh ? 'zh' : 'en']); }
+    catch { return; }
+    if (ctx.signal?.aborted || !res?.ok || !res.watch) return;
+    const block = renderWatch(res.watch, ctx);
     const findHero = (root) => {
-      if (String(root.className).split(/\s+/).includes('sc-hero')) return root;
+      if (String(root.className).split(/\s+/).includes('sc-profile-hero')) return root;
       for (const node of root.children ?? []) { const found = findHero(node); if (found) return found; }
       return null;
     };
     const hero = findHero(ctx.root);
     if (hero?.parentNode) {
       const siblings = Array.from(hero.parentNode.children);
-      hero.parentNode.insertBefore(strip, siblings[siblings.indexOf(hero) + 1] ?? null);
-    } else ctx.root.append(strip);
+      hero.parentNode.insertBefore(block, siblings[siblings.indexOf(hero) + 1] ?? null);
+    } else ctx.root.append(block);
   } };
+}
+
+export function renderGuideStrip({ groupKey, tips, activeKey, zh = true, badge = '', onNavigate = null, onToggle = null } = {}) {
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag); node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const storageKey = `sc-guide-open-${groupKey}`;
+  const isHidden = () => {
+    try { return globalThis.localStorage?.getItem(storageKey) !== '1'; } catch { return true; }
+  };
+  const setHidden = (val) => {
+    try {
+      if (val) globalThis.localStorage?.removeItem(storageKey);
+      else globalThis.localStorage?.setItem(storageKey, '1');
+    } catch {}
+  };
+  const strip = el('div', 'sc-guide-strip');
+  strip.setAttribute('role', 'region');
+  strip.setAttribute('aria-label', zh ? '当前页导览' : 'Current view guide');
+  const badgeEl = el('span', 'sc-guide-badge', badge || (zh ? '导览' : 'Guide'));
+  const msgEl = el('span', 'sc-guide-msg');
+  const nextBtn = el('button', 'sc-guide-next');
+  nextBtn.type = 'button';
+  nextBtn.hidden = true;
+  let nextTarget = null;
+  nextBtn.addEventListener('click', () => { if (nextTarget) onNavigate?.(nextTarget); });
+  const close = el('button', 'sc-guide-close', zh ? '收起' : 'Hide');
+  close.type = 'button';
+  close.setAttribute('aria-label', zh ? '收起导览' : 'Hide guide');
+  const syncVisibility = (hidden) => {
+    strip.hidden = hidden;
+    onToggle?.(hidden);
+  };
+  const update = (key) => {
+    const entry = tips?.[key];
+    if (!entry) return;
+    msgEl.textContent = entry.text || '';
+    if (entry.nextKey && entry.nextLabel && onNavigate) {
+      nextTarget = entry.nextKey;
+      nextBtn.textContent = entry.nextLabel;
+      nextBtn.hidden = false;
+    } else {
+      nextTarget = null;
+      nextBtn.hidden = true;
+    }
+  };
+  close.addEventListener('click', () => { setHidden(true); syncVisibility(true); });
+  strip.append(badgeEl, msgEl, nextBtn, close);
+  update(activeKey);
+  syncVisibility(isHidden());
+  return {
+    el: strip,
+    setActive(key) { update(key); },
+    setMethodHidden(hidden) {
+      strip.hidden = hidden || isHidden();
+    },
+    open() { setHidden(false); syncVisibility(false); },
+  };
 }
 
 export function makeGroupedPanel(baseId, panels) {
@@ -96,12 +179,36 @@ export function makeGroupedPanel(baseId, panels) {
     const content = el('div', 'sc-group-content'); content.id = `${id}-content`;
     const help = el('button', 'sc-deep-button sc-group-help', zh ? '方法说明' : 'Method');
     help.type = 'button'; help.id = `${id}-help`; help.setAttribute('aria-controls', content.id);
+    const guideBtn = el('button', 'sc-deep-button sc-guide-reopen', zh ? '导览' : 'Guide');
+    guideBtn.type = 'button';
     const buttons = new Map();
     const tabEntries = baseId === 'hardware'
       ? [['hardware', zh ? '总览' : 'Overview'], ['tokens', zh ? 'Token 消耗' : 'Token usage'], ['memory-coverage', zh ? '记忆状态' : 'Memory status'], ['context-fit', zh ? '上下文适配' : 'Context fit']]
       : baseId === 'persona'
-        ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '性格侧写' : 'Persona profile']]
+        ? [['mental-checkup', zh ? '心理体检' : 'Mental checkup'], ['persona', zh ? '画像与观察' : 'Profile & watch']]
         : null;
+    const guideTips = baseId === 'hardware'
+      ? {
+          hardware: { text: zh ? '先看上方总分与 4 问快诊；遇到报错、耗时或花销异常，按卡片提示点进对应详情。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
+          tokens: { text: zh ? '按天和模型拆解真实 Token 花费与缓存命中率，确认额度主要花在哪里。' : 'Break down daily and per-model token spend and cache hit rates.' },
+          'memory-coverage': { text: zh ? '查看记忆插件的检索命中、读写覆盖和失效情况，排查“记不住事”的原因。' : 'Inspect memory plugin retrieval hits and coverage to diagnose recall gaps.' },
+          'context-fit': { text: zh ? '对照历史消息体积与模型上下文上限，看提示词和对话有没有挤爆窗口。' : 'Compare historical message volume against the model window for headroom.' },
+        }
+      : baseId === 'persona'
+        ? {
+            'mental-checkup': {
+              text: zh ? '0 Token 本地初筛：检查人设规则是不是太紧绷、有没有内耗委屈，以及提示词占了多少窗口。' : 'Zero-token local scan of rule tightness, emotional strain, and prompt load.',
+              nextKey: 'persona',
+              nextLabel: zh ? '去看画像与观察 →' : 'View profile & watch →',
+            },
+            persona: {
+              text: zh ? '0 Token 本地汇总：人物性格卡 + 近 30 天心情、24H 活跃波浪、近期挂心和口癖变化。' : 'Zero-token summary: persona card, 24h rhythm wave, recent topics, and catchphrases.',
+              nextKey: 'mental-checkup',
+              nextLabel: zh ? '← 回到心理体检' : '← Back to mental checkup',
+            },
+          }
+        : null;
+    const toolbarSlot = !tabEntries ? el('div', 'sc-group-slot') : null;
     if (tabEntries) {
       for (const [key, label] of tabEntries) {
         const button = el('button', 'sc-group-tab', label); button.type = 'button';
@@ -111,8 +218,25 @@ export function makeGroupedPanel(baseId, panels) {
         buttons.set(key, button); tabs.append(button);
       }
       toolbar.append(tabs);
+    } else if (toolbarSlot) {
+      toolbar.append(toolbarSlot);
     }
-    toolbar.append(help); shell.append(toolbar, content); ctx.root.append(shell);
+    const actions = el('div', 'sc-group-actions');
+    actions.append(guideBtn, help);
+    toolbar.append(actions);
+    const guide = guideTips ? renderGuideStrip({
+      groupKey: baseId,
+      tips: guideTips,
+      activeKey: remembered,
+      zh,
+      onNavigate: (key) => select(key),
+      onToggle: (hidden) => { guideBtn.hidden = !hidden; },
+    }) : null;
+    if (!guide) guideBtn.hidden = true;
+    else guideBtn.addEventListener('click', () => guide.open(), { signal: ctx.signal });
+    shell.append(toolbar);
+    if (guide) shell.append(guide.el);
+    shell.append(content); ctx.root.append(shell);
     let current = remembered, child;
     ctx.signal?.addEventListener('abort', () => child?.abort(), { once: true });
     help.addEventListener('click', () => select(current === 'method' ? remembered : 'method'), { signal: ctx.signal });
@@ -122,6 +246,10 @@ export function makeGroupedPanel(baseId, panels) {
       const signal = child.signal; current = key;
       if (key !== 'method') remembered = key;
       const isHelp = key === 'method'; tabs.hidden = isHelp;
+      if (toolbarSlot) toolbarSlot.hidden = isHelp;
+      if (!isHelp && toolbarSlot && key !== 'deep-checkup') toolbarSlot.replaceChildren();
+      guide?.setMethodHidden(isHelp);
+      if (!isHelp) guide?.setActive(key);
       help.textContent = isHelp ? (zh ? '返回体检' : 'Back to checkup') : (zh ? '方法说明' : 'Method');
       help.setAttribute('aria-pressed', String(isHelp));
       for (const [view, button] of buttons) button.setAttribute('aria-selected', String(view === key));
@@ -135,7 +263,7 @@ export function makeGroupedPanel(baseId, panels) {
       }
       content.replaceChildren(mountRoot);
       const childCtx = {
-        ...ctx, root: mountRoot, signal,
+        ...ctx, root: mountRoot, signal, toolbarSlot, toolbarActions: actions, helpButton: help,
         navigate(view) { return select(view); },
         async invoke(method, args = []) {
           if (isHelp) method = ({ report: 'methodReport', text: 'methodText', refresh: 'methodRefresh' })[method] ?? method;

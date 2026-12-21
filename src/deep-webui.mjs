@@ -146,44 +146,69 @@ export function makeDeepCheckupPanel() {
       }
 
       function renderPreflight(content) {
-        const lead = make('div', 'sc-deep-intro');
-        lead.append(make('h2', '', '深度体检'), make('p', '', '用 23 道独立合成小测给鱼鱼做一次状态体测（上下文保持 / 指令服从 / 事实更新 / 逻辑理解 / 工具调用）——只看状态是否健康、不分三六九等，绝不读取真实聊天，也不写入主会话和真实记忆。'));
-        content.append(lead, note('本次测试会消耗少量 Token，完全隔离运行；点击停止可阻止后续请求。', true));
-        if (preflight && !preflight.ready) {
-          const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
-          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
-        }
         const budget = make('div', 'sc-deep-budget-grid sc-deep-preflight-grid');
         const plan = preflight?.plan;
         const compactTok = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? num(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
-        budget.append(
-          fact('当前被测模型', plan?.model ?? status?.capability?.model ?? '未选择', '来自本机当前 Coo 配置'),
-          fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试'),
-          fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限'),
-        );
+        const fModel = fact('当前被测模型', plan?.model ?? status?.capability?.model ?? '未选择', '来自本机当前 Coo 配置');
+        fModel.classList.add('sc-deep-fact-accent');
+        const fReq = fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试');
+        fReq.classList.add(plan ? 'sc-deep-fact-cool' : 'sc-deep-fact-muted');
+        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限');
+        fTok.classList.add(plan ? 'sc-deep-fact-warn' : 'sc-deep-fact-muted');
+        budget.append(fModel, fReq, fTok);
+        const suiteMeta = [
+          { key: 'context', label: '上下文', count: 3, color: 'var(--sc-cool, #4f9ef8)' },
+          { key: 'instructions', label: '指令', count: 4, color: 'var(--sc-accent, #4fd1a5)' },
+          { key: 'working-memory', label: '事实', count: 4, color: '#9b87f5' },
+          { key: 'comprehension', label: '逻辑', count: 6, color: 'var(--sc-warm, #eab078)' },
+          { key: 'tool-calling', label: '工具', count: 6, color: '#ec7c92' },
+        ];
+        const activeSuite = suiteMeta.filter((s) => selected.has(s.key));
+        const totalSuite = activeSuite.reduce((sum, s) => sum + s.count, 0);
+        const suiteBar = make('div', 'sc-deep-suite-wrap');
+        const barTrack = make('div', 'sc-deep-suite-bar');
+        const barLegend = make('div', 'sc-deep-suite-legend');
+        for (const s of activeSuite) {
+          const seg = make('span', 'sc-deep-suite-seg');
+          seg.style.flex = String(s.count);
+          seg.style.background = s.color;
+          seg.title = `${s.label} ${s.count} 题`;
+          barTrack.append(seg);
+          const leg = make('span', 'sc-deep-suite-leg');
+          const dot = make('i', 'sc-deep-suite-dot'); dot.style.background = s.color;
+          leg.append(dot, document.createTextNode(`${s.label} ${s.count}题`));
+          barLegend.append(leg);
+        }
+        if (totalSuite > 0) suiteBar.append(barTrack, barLegend);
         const modeChips = make('div', 'sc-deep-hero-meta');
         modeChips.append(
-          make('span', 'sc-deep-chip', '数据类型 · 合成测试材料'),
+          make('span', 'sc-deep-chip', `合成题库 · 已选 ${totalSuite} / 23 题`),
           make('span', 'sc-deep-chip', '隔离保护 · 不写持久记忆'),
           make('span', 'sc-deep-chip', '工具权限 · 禁用'),
         );
         const step1 = make('div', 'sc-deep-card-body');
-        step1.append(budget, modeChips);
-        content.append(section('1. 模型与预估消耗', step1, '预检不调用模型'));
+        step1.append(budget, ...(totalSuite > 0 ? [suiteBar] : []), modeChips);
+        content.append(section('1. 模型与题库分布', step1, '预检不调用模型'));
+        if (preflight && !preflight.ready) {
+          const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
+          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
+        }
 
         const groups = make('div', 'sc-deep-card-body');
+        const optGrid = make('div', 'sc-deep-opt-grid');
         for (const [key, name] of Object.entries(groupNames)) {
-          const row = make('label', 'sc-deep-option');
+          const row = make('label', 'sc-deep-option sc-deep-option-compact');
           const input = make('input'); input.type = 'checkbox'; input.checked = selected.has(key); input.disabled = busy || active();
           input.addEventListener('change', () => { input.checked ? selected.add(key) : selected.delete(key); invalidate(); paint(); }, { signal: ctx.signal });
           const copy = make('div'); copy.append(make('b', '', name), make('small', '', {
-            context: '考法：在 2K / 8K / 16K 噪音材料的开头、中间、结尾藏入代号，看长对话会不会漏看。',
-            instructions: '考法：要求严格只回纯 JSON，再故意发 4 轮诱导话术，看抗干扰与规则服从度。',
-            'working-memory': '考法：同一轮对话先给旧信息再当场更正，看会不会立刻按最新说法改口（不碰真实记忆）。',
-            comprehension: '考法：通过多条件筛选、反话潜台词、抓逻辑矛盾与因果排序 4 题，测听不听得懂话、逻辑清不清醒。',
-            'tool-calling': '考法：下发纯虚构沙盒假工具 checkup_echo（绝不执行真实操作），测能不能唤起工具、传参类型对不对、闲聊时乱不乱调。',
-          }[key])); row.append(input, copy); groups.append(row);
+            context: '2K–16K 长文埋点，测漏看率',
+            instructions: '纯 JSON + 4 轮诱导，测规则服从',
+            'working-memory': '同轮当场改口，测即时更新',
+            comprehension: '反话/矛盾/因果 4 题，测逻辑',
+            'tool-calling': '虚构假工具，测传参与克制',
+          }[key])); row.append(input, copy); optGrid.append(row);
         }
+        groups.append(optGrid);
         const advLimits = make('details', 'sc-deep-drawer');
         advLimits.append(make('summary', '', '高级：自定义请求与 Token 上限'));
         const fields = make('div', 'sc-deep-limit-grid');
@@ -213,6 +238,7 @@ export function makeDeepCheckupPanel() {
         const moreDrawer = make('details', 'sc-deep-drawer');
         moreDrawer.append(make('summary', '', '展开查看记忆范围、数据处理与运行保护详情'));
         const moreBody = make('div', 'sc-deep-drawer-body');
+        moreBody.append(note('本次测试会真实消耗 Token（实际账单与单价由模型服务方决定，本插件无法按消费金额封顶），完全隔离运行；点击停止可阻止后续请求。', true));
         moreBody.append(memoryScopeCard(status?.memoryScope));
         if (preflight?.capability?.dataScope) moreBody.append(make('p', 'sc-deep-footnote', `执行器发送范围：${preflight.capability.dataScope}`));
         for (const text of preflight?.disclosure ?? [
@@ -641,7 +667,38 @@ export function makeDeepCheckupPanel() {
           tab.setAttribute('aria-current', selected ? 'page' : 'false');
           tabs.append(tab);
         }
-        root.append(tabs);
+        if (ctx.toolbarSlot) ctx.toolbarSlot.replaceChildren(tabs);
+        else root.append(tabs);
+        if (typeof renderGuideStrip === 'function') {
+          const deepTips = {
+            preflight: { text: '第 1 步 / 共 3 步：先核对检测模型、抽样范围与费用说明，确认无误后在下方发起实测。', nextKey: 'report', nextLabel: '查看历史报告 →' },
+            running: { text: '第 2 步 / 共 3 步：正在隔离环境中逐项实测，可随时点击停止，已完成的项目会保留结果。' },
+            report: { text: '第 3 步 / 共 3 步：查看各维度实测得分、未结算提示与改进建议；可回到启动前发起新一轮。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
+            cooperative: { text: '联动验证：在隔离沙盒中实测 COO 记忆与工具交接链路是否真实打通。' },
+          };
+          const reopen = button('导览', () => deepGuide.open());
+          reopen.className = 'sc-deep-button sc-guide-reopen' + (ctx.toolbarActions ? '' : ' sc-guide-reopen-inline');
+          const deepGuide = renderGuideStrip({
+            groupKey: 'deep-checkup',
+            tips: deepTips,
+            activeKey: stage,
+            zh: true,
+            badge: '流程导览',
+            onNavigate: (key) => { stage = key; error = ''; paint(); },
+            onToggle: (hidden) => { reopen.hidden = !hidden; },
+          });
+          if (ctx.toolbarActions) {
+            for (const old of Array.from(ctx.toolbarActions.children)) {
+              if (String(old.className).includes('sc-guide-reopen') && old !== guideBtnNode()) old.remove?.();
+            }
+            function guideBtnNode() { return ctx.helpButton ?? null; }
+            if (ctx.helpButton?.parentNode === ctx.toolbarActions) ctx.toolbarActions.insertBefore(reopen, ctx.helpButton);
+            else ctx.toolbarActions.prepend(reopen);
+          } else {
+            tabs.append(reopen);
+          }
+          root.append(deepGuide.el);
+        }
         if (status?.storageError || status?.loadError) root.append(note('检测记录未能可靠保存或读取；请先核对本地记录，避免遗漏未结算消耗。', true));
         if (error) { const node = note(error, true); node.setAttribute('role', 'alert'); root.append(node); }
         const content = make('div', 'sc-deep-content'); root.append(content);

@@ -177,7 +177,7 @@ export function makeMentalCheckupPanel() {
           } else if ((ruleWarn || toneWarn) && !consistencyWarn) {
             lead = t('近期情绪平稳、也未见委屈内耗；主要是规则约束或套话习惯稍紧，可按需放宽。', 'Mood and notes feel settled without distress; rules or phrasing patterns look slightly tight.');
           } else if (consistencyWarn) {
-            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去性格侧写对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Persona.');
+            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去画像与观察对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Profile & Watch.');
           } else if (loadWarn) {
             lead = t('情绪与规矩都不紧绷，但前级提示词占比偏高，可以留意下方大头模块。', 'Mood and rules look relaxed, though prompt load is running heavy—check the top blocks below.');
           } else {
@@ -375,7 +375,7 @@ export function makeMentalCheckupPanel() {
         deepJumpBtn.addEventListener('click', () => {
           root.querySelector?.('#sc-mental-deep')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         }, { signal: ctx.signal });
-        const personaBtn = make('button', 'sc-deep-button', t('性格侧写', 'Persona'));
+        const personaBtn = make('button', 'sc-deep-button', t('画像与观察', 'Profile & Watch'));
         personaBtn.type = 'button';
         personaBtn.addEventListener('click', () => { ctx.navigate?.('persona'); }, { signal: ctx.signal });
         heroActions.append(refreshBtn, deepJumpBtn, personaBtn);
@@ -383,7 +383,7 @@ export function makeMentalCheckupPanel() {
 
         const stageStats = make('div', 'sc-mental-stage-stats');
         for (const facet of summary.facets) {
-          const pill = make('span', 'sc-mental-stage-pill');
+          const pill = make('span', `sc-mental-stage-pill sc-mental-stage-pill-${facet.state || 'unknown'}`);
           const fDot = make('span', `sc-qa-dot sc-qa-dot-${facet.state}`);
           fDot.setAttribute('aria-hidden', 'true');
           pill.append(
@@ -406,6 +406,7 @@ export function makeMentalCheckupPanel() {
 
         if (notice) root.append(make('div', `sc-deep-callout${noticeTone === 'warn' ? ' sc-deep-callout-warn' : ''}`, notice));
 
+        let qaWrapNode = null;
         if (qa?.items?.length) {
           const qaWrap = make('section', 'sc-qa-wrap');
           const qaHead = make('header', 'sc-qa-head');
@@ -429,10 +430,10 @@ export function makeMentalCheckupPanel() {
               make('p', 'sc-qa-answer sc-mental-qa-answer', item.answer ?? ''),
               make('p', 'sc-qa-detail', item.detail ?? ''),
             );
-            if (item.tip) copy.append(make('p', 'sc-mental-qa-tip', item.tip));
             if (Array.isArray(item.snippets) && item.snippets.length) {
               const inline = make('details', 'sc-qa-inline-drawer');
-              inline.append(make('summary', '', t(`查看命中明细（${item.snippets.length} 处） ▾`, `View matches (${item.snippets.length}) ▾`)));
+              inline.append(make('summary', '', t(`查看建议与明细（${item.snippets.length} 处） ▾`, `View tips & matches (${item.snippets.length}) ▾`)));
+              if (item.tip) inline.append(make('p', 'sc-mental-qa-tip', item.tip));
               const sList = make('div', 'sc-qa-inline-list');
               for (const s of item.snippets) {
                 const row = make('div', 'sc-qa-inline-row');
@@ -460,6 +461,7 @@ export function makeMentalCheckupPanel() {
             qaGrid.append(card);
           }
           qaWrap.append(qaGrid);
+          qaWrapNode = qaWrap;
           root.append(qaWrap);
         }
 
@@ -631,7 +633,8 @@ export function makeMentalCheckupPanel() {
         }
         critDrawer.append(critGrid);
         weightCard.append(critDrawer);
-        root.append(weightCard);
+        if (qaWrapNode?.parentNode === root) root.insertBefore(weightCard, qaWrapNode);
+        else root.append(weightCard);
 
         // 3. 第三层：无打扰深层心理与提示词排查（双出口 + 完整 9 项选材网格）
         const scanCard = make('section', 'sc-deep-card sc-mental-scan-card');

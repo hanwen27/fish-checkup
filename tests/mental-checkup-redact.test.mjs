@@ -51,3 +51,18 @@ for (const language of ['zh', 'en']) {
     });
   }
 }
+
+test('redactSensitiveText masks quoted JSON credential keys and values', () => {
+  const sample = JSON.stringify({
+    api_key: 'demo-api-key-value-123',
+    token: 'demo-token-value-456',
+    password: 'demo-password-789',
+    secretKey: 'demo-secret-000',
+    '密钥': '中文秘密值',
+    normalField: 'keep-visible',
+  });
+  const masked = redactSensitiveText(sample, 'zh');
+  assert.doesNotMatch(masked, /demo-api-key-value-123|demo-token-value-456|demo-password-789|demo-secret-000|中文秘密值/);
+  assert.match(masked, /"normalField":"keep-visible"/);
+  assert.match(masked, /\[已脱敏\]/);
+});

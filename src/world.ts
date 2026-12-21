@@ -18,7 +18,7 @@ import { dirname, join } from 'node:path';
 import { loadBotDefaults } from './deployment.mjs';
 
 import { collectAll } from './collect.mjs';
-import { buildReport, reportToText } from './report.mjs';
+import { buildReport, reportToText, agentDiagnosticPack } from './report.mjs';
 import { quizResultForState, pendingQuizBatch } from './quiz.mjs';
 import { TOOL_SCHEMAS, makeToolHandlers, QUIZ_TOOL, SUBMIT_TOOL } from './tools.mjs';
 import { pick } from './text.mjs';
@@ -30,8 +30,9 @@ import { createBuiltinIsolatedExecutor, resolveCheckupHome, type DeepExecutor } 
 import { readJsonFile } from './deployment.mjs';
 import { CooperativeCheckup } from './cooperative-checkup.mjs';
 import type { CooperativeHost } from './cooperative-host.ts';
-import { collectPassiveDiagnostics, passiveReportText } from './passive-diagnostics.mjs';
+import { collectPassiveDiagnostics, passiveReportText, buildExtensionDiagnosis } from './passive-diagnostics.mjs';
 import { buildMentalPack, collectMentalOverview, collectRuntimePromptStats, runMentalDeepScan } from './mental-checkup.mjs';
+import { buildFishWatch } from './fish-watch.mjs';
 import { buildOperationalQa } from './operational-qa.mjs';
 
 export const CHECKUP_ID = 'self-checkup';
@@ -393,7 +394,7 @@ export class CheckupWorld implements World {
           description: lang === 'zh'
             ? '温柔心理体检（认知负担与无打扰深层排查）、性格画像与奇遇小测'
             : 'Gentle wellbeing checkup, cognitive load, personality profile and curiosity quiz',
-          getMethods: ['report', 'mentalOverview', 'mentalStatus', 'methodReport', 'methodText'],
+          getMethods: ['report', 'mentalOverview', 'mentalStatus', 'fishWatch', 'methodReport', 'methodText'],
         },
         {
           id: 'deep-checkup',
@@ -598,6 +599,37 @@ export class CheckupWorld implements World {
       });
       return { ...overview, uiPrefs };
     }
+    if (panel === 'persona' && method === 'fishWatch') {
+      const lang = pick(String(args?.[0] ?? 'zh'));
+      let companionName = '';
+      try {
+        const compCfg = readJsonFile(join(this.homeDir, 'companion', 'config.json'));
+        companionName = String(compCfg?.displayName ?? '').trim();
+      } catch {}
+      const snap = this.safeSnapshot();
+      const runtimePrompts = await this.readRuntimePrompts();
+      const { personality, uiPrefs } = this.report(lang);
+      const mentalOverview = collectMentalOverview({
+        workspaceDir: this.memoryDir,
+        snapshot: snap,
+        inventory: this.passiveInventoryState,
+        executor: this.deepExecutor,
+        runtimePrompts,
+        companionName: companionName || this.botName || 'Coo',
+        contextWindow: this.contextWindow(),
+        personality,
+        language: lang,
+      });
+      const watch = buildFishWatch({
+        workspaceDir: this.memoryDir,
+        snapshot: snap,
+        personality,
+        mentalOverview,
+        companionName: companionName || this.botName || 'Coo',
+        language: lang,
+      });
+      return { ok: true, watch, uiPrefs };
+    }
     if (panel === 'persona' && method === 'mentalStatus') {
       return { ok: true, busy: this.mentalBusy, lastResult: this.mentalLastResult };
     }
@@ -662,6 +694,13 @@ export class CheckupWorld implements World {
     }
     if (method === 'text') {
       return { ok: true, text: reportToText(this.report('zh')) };
+    }
+    if (method === 'agentPack') {
+      if (!this.passiveInventoryState) await this.readHostInventory().catch(() => null);
+      const lang = pick(String(args?.[0] ?? 'zh'));
+      const r = this.report(lang);
+      const passive = this.passiveReport();
+      return { ok: true, text: agentDiagnosticPack(r, passive, r.extensionDiagnosis, lang) };
     }
     if (panel === 'persona' && method === 'startCreative') {
       if (!this.host) return { ok: false, error: 'world not mounted' };
@@ -806,7 +845,13 @@ export class CheckupWorld implements World {
       hasBaseline: Array.isArray(seen?.signals),
       seenKey: JSON.stringify(profile.signals.map(({ kind, key }) => [kind, key])),
     };
-    return { ...report, personality: { ...report.personality, profile: { ...profile, ...followup } }, uiPrefs: this.uiPrefs() };
+    const passive = this.passiveReport();
+    const extensionDiagnosis = buildExtensionDiagnosis({
+      inventory: this.passiveInventoryState ?? this.cooperative.status().inventory,
+      activity: passive?.activity,
+      dynamicExtensions: this.dynamicExtensionNames(),
+    });
+    return { ...report, extensionDiagnosis, personality: { ...report.personality, profile: { ...profile, ...followup } }, uiPrefs: this.uiPrefs() };
   }
 
   private readHostContextWindow(): number | null {

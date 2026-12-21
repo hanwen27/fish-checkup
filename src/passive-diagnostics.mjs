@@ -246,6 +246,97 @@ export function buildMemoryReport(snapshot, { inventory = null, activity = null 
     testedImplementations: 0, limitations: ['此页为只读观察，不写入测试记忆、不额外调用模型。'] };
 }
 
+export function buildExtensionDiagnosis({ inventory = null, activity = null, dynamicExtensions = [] } = {}) {
+  const inventoryReady = ['read', 'ready'].includes(inventory?.status);
+  const allExtensions = inventoryReady && Array.isArray(inventory?.rows) ? inventory.rows.slice(0, 100) : [];
+  const enabledList = allExtensions.filter((item) => item?.enabled === true);
+  const memoryRe = /memory|brain|fishtools|fishbrain|continuity|记忆|鱼脑/i;
+  const memEnabled = enabledList.filter((item) => {
+    const id = String(item?.id ?? '');
+    const pkg = String(item?.name ?? '');
+    if (id === 'self-checkup' || pkg === 'cortico-world-self-checkup') return false;
+    return memoryRe.test(`${id} ${pkg} ${item?.label ?? ''} ${item?.description ?? ''}`);
+  });
+  const memoryPlugins = memEnabled.map((item) => label(item?.label, label(item?.name, item?.id ?? 'unknown')));
+  const activityRows = Array.isArray(activity?.rows) ? activity.rows : [];
+  const labelMap = new Map();
+  for (const row of allExtensions) {
+    if (row?.id) labelMap.set(String(row.id), label(row.label, label(row.name, row.id)));
+    if (row?.name) labelMap.set(String(row.name), label(row.label, String(row.name)));
+  }
+  const failingPlugins = activityRows
+    .filter((r) => Number(r?.calls) >= 5 && Number(r?.failures) / Number(r.calls) >= 0.25)
+    .map((r) => ({
+      id: String(r.id),
+      label: labelMap.get(String(r.id)) ?? String(r.id),
+      calls: Number(r.calls),
+      failures: Number(r.failures),
+      rate: Math.round((Number(r.failures) / Number(r.calls)) * 100),
+    }));
+  const dynamicList = Array.isArray(dynamicExtensions) ? [...new Set(dynamicExtensions.map((x) => String(x)).filter(Boolean))] : [];
+  const conflicts = [];
+  const warnings = [];
+  if (memoryPlugins.length >= 2) {
+    conflicts.push({
+      code: 'multiple-memory-plugins',
+      zh: `已同时启用 ${memoryPlugins.length} 个记忆相关扩展（${memoryPlugins.join('、')}），可能存在重复注入或检索重叠。`,
+      en: `${memoryPlugins.length} memory extensions enabled simultaneously (${memoryPlugins.join(', ')}); check for duplicate injection or retrieval overlap.`,
+    });
+  }
+  for (const fp of failingPlugins) {
+    warnings.push({
+      code: 'high-tool-failure',
+      zh: `「${fp.label}」近期工具调用失败率较高（${fp.failures}/${fp.calls}，${fp.rate}%）。`,
+      en: `${fp.label} shows elevated tool failure rate (${fp.failures}/${fp.calls}, ${fp.rate}%).`,
+    });
+  }
+  if (dynamicList.length > 0) {
+    const preview = dynamicList.slice(0, 5).join('、');
+    const tailZh = dynamicList.length > 5 ? ` 等 ${dynamicList.length} 个` : '';
+    const previewEn = dynamicList.slice(0, 5).join(', ');
+    const tailEn = dynamicList.length > 5 ? `, +${dynamicList.length - 5} more` : '';
+    warnings.push({
+      code: 'dynamic-prefix-refresh',
+      zh: `检测到 ${dynamicList.length} 个实时刷新前缀的动态扩展（${preview}${tailZh}），会拉低前缀缓存命中率。`,
+      en: `${dynamicList.length} dynamic prefix-refreshing extension(s) (${previewEn}${tailEn}) active; this naturally lowers prefix cache hit rates.`,
+    });
+  }
+  const status = !inventoryReady && !failingPlugins.length && !dynamicList.length
+    ? 'unknown'
+    : (conflicts.length > 0 || failingPlugins.length > 0) ? 'warn' : 'ok';
+  const summaryZh = status === 'unknown'
+    ? '尚未读取到宿主扩展清单，仅可确认本地工作区与记录。'
+    : conflicts.length
+      ? conflicts[0].zh
+      : failingPlugins.length
+        ? warnings[0].zh
+        : dynamicList.length
+          ? `已启用 ${enabledList.length} 个扩展，未发现记忆冲突或工具异常（含 ${dynamicList.length} 个动态前缀扩展）。`
+          : `已扫描 ${allExtensions.length} 个扩展（启用 ${enabledList.length} 个），暂未发现明显扩展冲突或高失败率插件。`;
+  const summaryEn = status === 'unknown'
+    ? 'Host extension inventory unavailable; conflict check is limited to observed logs.'
+    : conflicts.length
+      ? conflicts[0].en
+      : failingPlugins.length
+        ? warnings[0].en
+        : dynamicList.length
+          ? `${enabledList.length} extension(s) enabled with no memory conflicts or failing tools (${dynamicList.length} dynamic prefix).`
+          : `Scanned ${allExtensions.length} extension(s) (${enabledList.length} enabled); no obvious conflicts or failing plugins detected.`;
+  return {
+    status,
+    inventoryReady,
+    totalExtensions: allExtensions.length,
+    enabledExtensions: enabledList.length,
+    memoryPlugins,
+    dynamicExtensions: dynamicList,
+    failingPlugins,
+    conflicts,
+    warnings,
+    summaryZh,
+    summaryEn,
+  };
+}
+
 export function collectPassiveDiagnostics({ dataDir, snapshot, contextWindow, inventory, timezone, workspaceDir = null, now = Date.now(), sampleDays = 7 }) {
   const until = now; const since = until - Math.min(90, Math.max(1, sampleDays)) * DAY;
   const source = readBoundedJsonl(join(dataDir, 'usage.jsonl'));

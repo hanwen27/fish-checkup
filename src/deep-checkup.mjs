@@ -301,6 +301,7 @@ export class DeepCheckup {
 
   async execute(plan) {
     let consecutiveFailures = 0;
+    let unsettledCarry = null;
     for (const [index, testCase] of plan.cases.entries()) {
       if (this.run.state !== 'running' || this.closed) break;
       const cap = this.inspect();
@@ -313,7 +314,14 @@ export class DeepCheckup {
       }
       this.run.requests += 1;
       this.run.current = testCase.id;
-      this.run.unsettled = copy(reservation);
+      this.run.unsettled = unsettledCarry
+        ? {
+          ...copy(reservation),
+          inputTokens: unsettledCarry.inputTokens + reservation.inputTokens,
+          outputTokens: unsettledCarry.outputTokens + reservation.outputTokens,
+          maxCostCny: unsettledCarry.maxCostCny + reservation.maxCostCny,
+        }
+        : copy(reservation);
       if (!this.persist()) {
         this.run.requests -= 1; this.run.unsettled = null; this.run.current = null;
         this.run.reason = 'storage-unavailable'; break;
@@ -331,8 +339,8 @@ export class DeepCheckup {
       const cancelled = this.run.state === 'stopping' || this.closed;
       if (metered) {
         usage.inputTokens += response.inputTokens; usage.outputTokens += response.outputTokens; usage.costCny += response.costCny;
-        this.run.unsettled = null;
-      } else { usage.complete = false; }
+        this.run.unsettled = unsettledCarry ? copy(unsettledCarry) : null;
+      } else { usage.complete = false; unsettledCarry = copy(this.run.unsettled); }
       let score = { outcome: 'invalid', reason: 'usage-unavailable' };
       if (metered) score = exceeded ? { outcome: 'invalid', reason: 'executor-limit-violation' }
         : response.ok !== true ? { outcome: 'invalid', reason: cancelled ? 'cancelled' : 'request-failed' }
@@ -353,7 +361,7 @@ export class DeepCheckup {
       if (!this.persist()) this.run.reason = 'storage-unavailable';
       if (this.run.reason) break;
     }
-    if (!this.run.reason && this.run.state === 'running') this.run.unsettled = null;
+    if (!this.run.reason && this.run.state === 'running' && !unsettledCarry) this.run.unsettled = null;
     this.run.current = null;
     this.run.state = this.run.state === 'stopping' || this.closed ? 'stopped' : this.run.reason ? 'paused' : 'completed';
     this.run.endedAt = this.now();
