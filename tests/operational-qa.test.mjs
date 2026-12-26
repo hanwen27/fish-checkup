@@ -202,8 +202,8 @@ test('localization inputs and score ring bonus labels', async () => {
   }
   const ui = readFileSync(new URL('../dist/webui.js', import.meta.url), 'utf8');
   assert.match(ui, /'memory-coverage', zh \? '记忆状态' : 'Memory status'/);
-  const start = ui.indexOf('function scoreRing(');
-  const fn = ui.slice(start, ui.indexOf('\r\n}', start) + 3);
+  const fn = ui.match(/function scoreRing\([\s\S]*?\r?\n\}/)?.[0];
+  assert.ok(fn, 'scoreRing function must be present in the built WebUI');
   const document = { createElementNS: () => ({ children: [], setAttribute() {}, append(child) { this.children.push(child); } }) };
   const scoreRing = runInNewContext(`${fn}; scoreRing`, { document });
   for (const score of [0, 99, 100, 101, 102, 103, 104, 105, NaN]) {
