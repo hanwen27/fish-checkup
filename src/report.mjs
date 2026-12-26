@@ -12,6 +12,7 @@ import { dimensionGuide } from './hardware-guide.mjs';
 import { explainCalibration } from './scale.mjs';
 import { deriveStats, collectTags } from './tags.mjs';
 import { DIM_TITLES, DIM_FORMULAS, LEVELS, STATES, UI, pick } from './text.mjs';
+import { redactSensitiveText, safeReportField } from './report-privacy.mjs';
 
 /**
  * @param {object} snapshot  collect.mjs 的产物
@@ -26,10 +27,10 @@ export function buildReport(snapshot, {
   live = null,
   creativeResult = null,
   now = new Date(),
-  dynamicExtensions = [],
+  enabledExtensions = [],
 } = {}) {
   const lang = pick(language);
-  const hardware = runHardware(snapshot, { contextWindow, dynamicExtensions });
+  const hardware = runHardware(snapshot, { contextWindow, enabledExtensions });
   const behavior = runBehavior(snapshot);
   const axes = localizeDimensions(hardware.dimensions, lang).map((dimension) => ({
     ...dimension, ...dimensionGuide(dimension, lang),
@@ -148,6 +149,27 @@ function localizeDimensions(dims, lang) {
   }));
 }
 
+// The short spoken report limits extension details to host state changes.
+function extensionNotices(ext, lang, brief = false) {
+  if (!ext) return [];
+  const zh = lang === 'zh';
+  const hidden = zh ? '[已脱敏]' : '[redacted]';
+  const hostFallback = {
+    'extension-load-failed': zh ? '扩展加载失败' : 'Extension load failure',
+    'world-not-mounted': zh ? '配置启用的扩展当前未运行' : 'Enabled extension not running',
+    'checkup-pending-restart': zh ? '下次启动后核对体检版本' : 'Verify checkup version after restart',
+  };
+  const messages = new Set();
+  for (const item of [...(ext.conflicts ?? []), ...(ext.warnings ?? [])]) {
+    const text = item?.[lang];
+    if (typeof text !== 'string' || !text.trim()) continue;
+    const isHostNotice = Object.hasOwn(hostFallback, item.code);
+    if (brief && !isHostNotice) continue;
+    messages.add(safeReportField(text, lang, isHostNotice ? `${hostFallback[item.code]} ${hidden}` : hidden));
+  }
+  return [...messages];
+}
+
 /**
  * 纯文本报告，给「复制报告」和工具回执用。
  *
@@ -182,6 +204,8 @@ export function reportToText(report, { language = report.language, mode = 'detai
     }
     lines.push('');
   }
+  const notices = extensionNotices(report.extensionDiagnosis, lang);
+  if (notices.length) lines.push(zh ? '【扩展提醒】' : '[Extension notices]', ...notices, '');
   const p = report.personality;
   const character = p.profile?.character;
   if (character) {
@@ -286,6 +310,7 @@ function briefText(report, { language = report.language } = {}) {
       ? '稳定性只统计模型请求结果；这份报告没有核实失败根因，不能单凭分数归因于机器、网络或服务端。'
       : 'Stability reflects model-request outcomes only. This report does not verify root causes or attribute failures to the machine, network, or service.');
   }
+  lines.push(...extensionNotices(report.extensionDiagnosis, lang, true));
   const personality = report.personality;
   if (personality?.profile || personality?.taken || personality?.quizProgress || personality?.tags) {
     const character = personality.profile?.character;
@@ -309,7 +334,11 @@ function fmt(ms) {
 }
 
 export function agentDiagnosticPack(report, passive = null, extDiag = null, lang = 'zh') {
-  const zh = pick(lang) === 'zh';
+  const language = pick(lang);
+  const zh = language === 'zh';
+  const hidden = zh ? '[已脱敏]' : '[redacted]';
+  const safe = (value, fallback) => safeReportField(value, language, fallback);
+  const metric = value => Number.isFinite(value) ? value : zh ? '未知' : 'unknown';
   const hw = report?.hardware ?? {};
   const dims = hw.dimensions ?? [];
   const ext = extDiag ?? report?.extensionDiagnosis ?? null;
@@ -318,34 +347,39 @@ export function agentDiagnosticPack(report, passive = null, extDiag = null, lang
   const lines = [];
   lines.push(zh ? '## 鱼鱼体检 · 外部 AI 问诊诊断包（已脱敏）' : '## Fish Checkup · Redacted Diagnostic Pack for AI');
   lines.push(zh
-    ? `> 采样时间：${fmt(report?.collectedAt)} · 统计窗口：${report?.sampleDays ?? 7} 天 · 仅含聚合指标与扩展清单，不含聊天原文或密钥。`
-    : `> Collected: ${fmt(report?.collectedAt)} · Window: ${report?.sampleDays ?? 7}d · Aggregated metrics & extension inventory only; no chat logs or keys.`);
+    ? `> 采样时间：${fmt(report?.collectedAt)} · 统计窗口：${metric(report?.sampleDays ?? 7)} 天 · 仅含聚合指标与扩展清单，不含聊天原文或密钥。`
+    : `> Collected: ${fmt(report?.collectedAt)} · Window: ${metric(report?.sampleDays ?? 7)}d · Aggregated metrics & extension inventory only; no chat logs or keys.`);
   lines.push('');
-  const scoreText = hw.overall === null || hw.overall === undefined
+  const scoreText = !Number.isFinite(hw.overall)
     ? (zh ? '样本不足（暂无总分）' : 'Insufficient data')
-    : `${hw.overall}${hw.bonus > 0 ? ` (100+${hw.bonus})` : '/100'} · ${hw.level ?? ''}`;
+    : `${hw.overall}${Number.isFinite(hw.bonus) && hw.bonus > 0 ? ` (100+${hw.bonus})` : '/100'} · ${safe(hw.level)}`;
   lines.push(zh ? `### 1. 运行健康总分：${scoreText}` : `### 1. Operational Health Score: ${scoreText}`);
   for (const d of dims) {
     const val = d.checkLabel ?? (Number.isFinite(d.score) ? `${d.score}分` : (zh ? '未知' : 'unknown'));
     const status = d.state === 'bad' ? '🔴' : d.state === 'warn' ? '🟡' : d.state === 'ok' ? '🟢' : '⚪';
-    lines.push(`- ${status} **${d.title}**：${val} — ${d.takeaway ?? d.headline ?? ''}`);
+    lines.push(`- ${status} **${safe(d.title)}**：${safe(val)} — ${safe(d.takeaway ?? d.headline)}`);
   }
   lines.push('');
   lines.push(zh ? '### 2. 扩展清单与冲突排查' : '### 2. Extensions & Conflict Check');
   if (ext) {
-    lines.push(`- ${zh ? '综述' : 'Summary'}：${zh ? ext.summaryZh : ext.summaryEn}`);
+    lines.push(`- ${zh ? '综述' : 'Summary'}：${safe(zh ? ext.summaryZh : ext.summaryEn)}`);
     if (ext.inventoryReady) {
       lines.push(zh
-        ? `- 已扫描 ${ext.totalExtensions} 个扩展（当前启用 ${ext.enabledExtensions} 个）`
-        : `- Scanned ${ext.totalExtensions} extension(s) (${ext.enabledExtensions} enabled)`);
+        ? `- 已扫描 ${metric(ext.totalExtensions)} 个扩展（当前启用 ${metric(ext.enabledExtensions)} 个）`
+        : `- Scanned ${metric(ext.totalExtensions)} extension(s) (${metric(ext.enabledExtensions)} enabled)`);
     }
     if (ext.memoryPlugins?.length) {
+      const names = ext.memoryPlugins.map(name => safe(name));
       lines.push(zh
-        ? `- 已启用记忆扩展：${ext.memoryPlugins.join('、')}`
-        : `- Enabled memory extensions: ${ext.memoryPlugins.join(', ')}`);
+        ? `- 已启用记忆扩展：${names.join('、')}`
+        : `- Enabled memory extensions: ${names.join(', ')}`);
     }
-    for (const c of ext.conflicts ?? []) lines.push(`- ⚠️ ${zh ? c.zh : c.en}`);
-    for (const w of ext.warnings ?? []) lines.push(`- ℹ️ ${zh ? w.zh : w.en}`);
+    for (const c of ext.conflicts ?? []) lines.push(`- ⚠️ ${safe(zh ? c.zh : c.en)}`);
+    for (const w of ext.warnings ?? []) {
+      const fallback = w.code === 'extension-load-failed'
+        ? (zh ? `扩展加载失败 ${hidden}` : `Extension load failure ${hidden}`) : hidden;
+      lines.push(`- ℹ️ ${safe(zh ? w.zh : w.en, fallback)}`);
+    }
   } else {
     lines.push(zh ? '- 暂未读取到扩展冲突数据。' : '- Extension diagnosis unavailable.');
   }
@@ -354,13 +388,13 @@ export function agentDiagnosticPack(report, passive = null, extDiag = null, lang
     lines.push(zh ? '### 3. 上下文与记忆水位' : '### 3. Context & Memory Headroom');
     if (ctx) {
       lines.push(zh
-        ? `- 上下文目标 / 模型窗口 / P90 输入：${ctx.configured ?? '未知'} / ${ctx.modelWindow ?? '未知'} / ${ctx.p90Input ?? '未知'}`
-        : `- Target / Model Window / P90 Input: ${ctx.configured ?? 'unknown'} / ${ctx.modelWindow ?? 'unknown'} / ${ctx.p90Input ?? 'unknown'}`);
+        ? `- 上下文目标 / 模型窗口 / P90 输入：${metric(ctx.configured)} / ${metric(ctx.modelWindow)} / ${metric(ctx.p90Input)}`
+        : `- Target / Model Window / P90 Input: ${metric(ctx.configured)} / ${metric(ctx.modelWindow)} / ${metric(ctx.p90Input)}`);
     }
     if (mem) {
       lines.push(zh
-        ? `- 记忆模式：${mem.modeLabel ?? '未知'}（${mem.badge ?? ''}）`
-        : `- Memory mode: ${mem.modeLabel ?? 'unknown'}`);
+        ? `- 记忆模式：${safe(mem.modeLabel ?? '未知')}（${safe(mem.badge)}）`
+        : `- Memory mode: ${safe(mem.modeLabel ?? 'unknown')}`);
     }
   }
   lines.push('');
@@ -368,7 +402,7 @@ export function agentDiagnosticPack(report, passive = null, extDiag = null, lang
   lines.push(zh
     ? '1. 结合上面最低分或标黄维度，最可能拖慢或导致报错的原因是什么？\n2. 扩展清单里是否存在功能重叠、前缀缓存拉低或工具高失败的冲突组合？\n3. 按当前模型窗口与 P90 输入水位，我的上下文配置需不需要微调？'
     : '1. Based on the lowest/warned dimensions above, what is the most likely root cause of errors or slowness?\n2. Do the enabled extensions show overlap, prefix-cache churn, or high tool failure conflicts?\n3. Given the model window and P90 input, should I tune my context settings?');
-  return lines.join('\n');
+  return redactSensitiveText(lines.join('\n'), language);
 }
 
 export { summarize };

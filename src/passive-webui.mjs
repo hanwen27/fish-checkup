@@ -1,3 +1,5 @@
+import { assessContextFit } from './context-fit.mjs';
+
 /** Local aggregate diagnostics; no external assets, unsafe HTML, model calls or raw logs. */
 export function makePassivePanel(view) {
   return { async mount(ctx) {
@@ -43,14 +45,16 @@ export function makePassivePanel(view) {
     function renderTokens() {
       const u = data.usage, a = data.activity;
       const tokOk = u.state === 'ready' && u.complete === u.requests && u.requests > 0;
-      const tokTone = !u.requests ? 'unknown' : tokOk ? 'ok' : 'warn';
-      const tokBadge = !u.requests ? '暂无样本' : tokOk ? '计量完整' : '部分缺报';
+      const estimated = u.estimatedRecords > 0;
+      const todayHigh = (u.todayComparisons ?? []).filter(r => r.state === 'higher');
+      const tokTone = todayHigh.length ? 'warn' : !u.requests || (estimated && tokOk) ? 'unknown' : tokOk ? 'ok' : 'warn';
+      const tokBadge = todayHigh.length ? '今日用量偏高' : !u.requests ? '暂无样本' : !tokOk ? '部分缺报' : estimated ? '含估算' : '计量完整';
       const tokHero = el('section', `sc-ctx-hero sc-ctx-hero-${tokTone}`);
       const tokTop = el('div', 'sc-ctx-hero-top');
       const tokTitle = el('div', 'sc-ctx-hero-title');
       tokTitle.append(
         el('span', `sc-pass-pill sc-pass-pill-${tokTone === 'ok' ? 'ok' : tokTone === 'warn' ? 'warn' : 'muted'}`, tokBadge),
-        el('h3', '', `Token 消耗总览${u.days?.length ? ` · 近 ${u.days.length} 天` : ''}`),
+        el('h3', '', `Token 消耗总览${Number.isFinite(data.sampleDays) ? ` · 近 ${data.sampleDays} 天` : ''}`),
       );
       const tokFig = el('div', 'sc-ctx-hero-figure');
       const totalTok = u.inputKnown + u.outputKnown ? token(u.knownTotal) : { text: '未知', title: null };
@@ -58,11 +62,11 @@ export function makePassivePanel(view) {
       if (totalTok.title) tokFigVal.title = totalTok.title;
       tokFig.append(
         tokFigVal,
-        el('small', '', `已知合计（${format(u.complete)}/${format(u.requests)} 条完整计量）`),
+        el('small', '', `${estimated ? '参考合计，含估算' : '已知合计'}（${format(u.complete)}/${format(u.requests)} 条有输入和输出）`),
       );
       tokTop.append(tokTitle, tokFig);
       const tokChips = el('div', 'sc-mem-chips');
-      const cacheTone = !Number.isFinite(u.cacheRate) ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : u.cacheRate < 0.4 ? ' sc-chip-warn' : ' sc-chip-cool';
+      const cacheTone = !Number.isFinite(u.cacheRate) || u.cacheKnown < u.cacheSampleMin ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : ' sc-chip-warn';
       tokChips.append(
         el('span', 'sc-deep-chip sc-chip-cool', `输入 ${u.inputKnown ? token(u.input).text : '未知'}`),
         el('span', 'sc-deep-chip sc-chip-ok', `输出 ${u.outputKnown ? token(u.output).text : '未知'}`),
@@ -71,16 +75,22 @@ export function makePassivePanel(view) {
       );
       tokHero.append(tokTop, tokChips, el('p', 'sc-ctx-hero-desc', u.summary));
       body.append(tokHero);
+      if (todayHigh.length) {
+        const rows = todayHigh.map(r => [r.name, format(r.samples), format(r.average), format(r.baseline), r.ratio.toFixed(2) + ' 倍']);
+        body.append(card('今日临时观察', table(['模型与角色', '今日样本', '单次均量', '历史参考', '倍数'], rows),
+          '按本机部署时区，以至少 3 个历史日期的单次均量中位数作参考。每日至少 5 笔完整实测，今日尚未结束。'));
+      }
       const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`));
       const detailDrawer = el('details', 'sc-deep-card sc-ctx-drawer');
-      detailDrawer.append(el('summary', '', '查看明细指标（已知输入／输出／缓存／失败量）'));
+      detailDrawer.append(el('summary', '', '查看明细指标（输入／输出／缓存／失败量）'));
       const detailBody = el('div', 'sc-ctx-drawer-body');
-      detailBody.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
-        tile('已知输出', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条已回报`),
-        tile('已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入 + 输出；缺报部分未计入'),
-        tile('用量记录', format(u.requests), `完整计量 ${format(u.complete)} 条`),
+      detailBody.append(tiles(tile('输入量', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条有记录`),
+        tile('输出量', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条有记录`),
+        tile(estimated ? '参考合计，含估算' : '已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入与输出之和，缺报部分未计入'),
+        tile('用量记录', format(u.requests), estimated ? `含 ${format(u.estimatedRecords)} 条估算记录` : `完整计量 ${format(u.complete)} 条`),
         tile('配对样本缓存命中', percent(u.cacheRate), `${u.cacheKnown}/${u.requests} 条可计算；缓存包含在输入中`),
-        tile('失败／取消／丢弃的已知量', u.requests ? token(u.failedKnown) : '未知', '计入总量；未上报用途与状态不猜测')));
+        tile('失败／取消／丢弃的记录量', u.requests ? token(u.failedKnown) : '未知',
+          u.failedIncomplete ? `${format(u.failedIncomplete)} 条计量不完整，仅合计已记录部分` : '已计入总量')));
       detailBody.append(card('缓存与输出计量', tiles(
         tile('配对样本缓存输入', u.cacheKnown ? token(u.cached) : '未知', '已包含在输入量中'),
         tile('配对样本未缓存输入', token(u.uncachedPaired), '仅输入与缓存都回报的样本'),
@@ -99,12 +109,14 @@ export function makePassivePanel(view) {
       const plugins = new Map();
       for (const r of a.rows) plugins.set(r.id, { id: r.id, calls: r.calls, replyChars: r.charsKnown ? r.chars : 0, reported: null });
       for (const r of u.worldReported) {
-        const id = String(r.name); const row = plugins.get(id) ?? { id, calls: 0, replyChars: 0, reported: null };
-        row.reported = r.knownTotal; row.calls = Math.max(row.calls, r.requests); plugins.set(id, row);
+        const id = String(r.name); const row = plugins.get(id) ?? { id, calls: a.state === 'ready' && !a.limited && !a.omittedGroups && !a.unreadable && !a.bad && !a.invalidTime ? 0 : null, replyChars: 0, reported: null };
+        row.reported = r.knownTotal; row.requests = r.requests;
+        row.estimated = r.estimatedRecords > 0; plugins.set(id, row);
       }
       const ranking = [...plugins.values()].map((r) => {
         const display = labelMap[r.id] ?? '';
-        return { ...r, display, amount: r.reported ?? Math.round(r.replyChars / 2), kind: r.reported === null ? '估算' : '实报' };
+        return { ...r, display, amount: r.reported ?? Math.round(r.replyChars / 2),
+          kind: r.reported === null ? '估算' : r.estimated ? '含估算' : '实报' };
       }).sort((x, y) => y.amount - x.amount);
       const totalPlugin = ranking.reduce((sum, r) => sum + r.amount, 0);
       const maxPlugin = Math.max(1, ...ranking.map((r) => r.amount));
@@ -147,12 +159,25 @@ export function makePassivePanel(view) {
         bar.append(fill);
         const pctText = totalPlugin > 0 ? ` · ${((r.amount / totalPlugin) * 100).toFixed(1)}%` : '';
         const amount = el('span', '', `${formatTokenCompact(r.amount)} ${r.kind}${pctText}`); amount.title = String(r.amount);
-        return [name, bar, amount, `${format(r.calls)} 次`];
+        return [name, bar, amount, (r.calls === null ? '工具调用未知' : format(r.calls) + ' 次工具') + (r.requests ? ' · ' + format(r.requests) + ' 次模型请求' : '')];
       });
       pluginBody.append(table(['插件', '消耗占比', '消耗量', '调用次数'], pluginRows));
-      body.append(card('各插件消耗排行', pluginBody, 'Coo 账单未按插件拆分；有独立上报时优先显示实报 Token，其余按工具回执体量估算带入 Token。'));
+      const toolCoverage = a.state !== 'ready' ? '暂无可读的工具日志。'
+        : (Number.isFinite(a.totalCalls) ? '工具调用 ' + format(a.totalCalls) + ' 次。' : '')
+          + (Number.isFinite(a.hostFailures) ? `宿主标记 ${format(a.hostFailures)} 次调用失败，另有回执报告失败 ${format(a.resultFailures)} 次。后者可能是被查询的动作失败。截断回执 ${format(a.truncatedReceipts)} 条，截断内容和自由文本不参与判断。` : '')
+          + (a.limited || a.unreadable || a.bad || a.invalidTime ? '工具日志读取不完整，以下为已知样本。' : '')
+          + (a.omittedGroups ? `仅列出 100 组，优先保留失败信号占比高的组，另有 ${format(a.omittedGroups)} 组未显示。` : '');
+      if (toolCoverage) body.append(box(toolCoverage, !!(a.limited || a.unreadable || a.bad || a.invalidTime || a.omittedGroups)));
+      const flaggedTools = a.rows.filter(r => r.failures > 0 && Number.isFinite(r.hostFailures));
+      if (flaggedTools.length) {
+        const drawer = el('details', 'sc-deep-card');
+        drawer.append(el('summary', '', '查看工具失败来源'), table(['插件', '调用次数', '宿主标记失败', '回执报告失败'],
+          flaggedTools.map(r => [labelMap[r.id] || r.id, format(r.calls), format(r.hostFailures), format(r.resultFailures)])));
+        body.append(drawer);
+      }
+      body.append(card('各插件消耗排行', pluginBody, '优先使用插件独立用量记录，缺少记录时按工具回执长度估算。排行仅供参考，无法据此分摊账单。'));
       body.append(charts, detailDrawer);
-      body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 256 个运行目录、每份末尾 256 KiB／1,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
+      body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 512 个运行目录，每份末尾 4 MiB 或 10,000 行，合计 64 MiB 或 256,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
     }
     function renderMemory() {
       const m = data.memory;
@@ -161,14 +186,16 @@ export function makePassivePanel(view) {
       const enabledCount = pluginRows.filter((r) => r.enabled === true).length;
       const wsRow = m.rows.find((r) => r.id === 'workspace-storage');
       const wsOk = wsRow?.status === 'observed';
+      const fileLabel = wsRow?.badge ?? (wsOk && m.workspace?.files > 0 ? '抽查可读' : '待核验');
+      const tone = ov.tone ?? 'muted';
       const pill = (text, tone = 'muted') => el('span', `sc-pass-pill sc-pass-pill-${tone}`, text);
 
       // 1. 顶部结论 Hero 卡（一眼看懂记忆健康、主力方案、活跃度）
-      const hero = el('section', `sc-mem-hero sc-mem-hero-${wsOk ? 'ok' : 'warn'}`);
+      const hero = el('section', `sc-mem-hero sc-mem-hero-${tone}`);
       const heroTop = el('div', 'sc-mem-hero-top');
       const heroTitle = el('div', 'sc-mem-hero-title');
       heroTitle.append(
-        pill(ov.badge ?? (wsOk ? '记忆状态正常' : '需检查目录'), wsOk ? 'ok' : 'warn'),
+        pill(ov.badge ?? fileLabel, tone),
         el('h3', '', ov.modeLabel ?? 'Coo 原生工作区记忆'),
       );
       const refresh = button('刷新清单', async () => {
@@ -181,9 +208,9 @@ export function makePassivePanel(view) {
       const heroDesc = el('p', 'sc-mem-hero-desc', ov.headline ?? m.summary);
       const heroChips = el('div', 'sc-mem-chips');
       heroChips.append(
-        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `已扫描 ${ov.totalExtensions ?? 0} 个扩展` : '宿主清单未读取'),
-        el('span', 'sc-deep-chip', `记忆插件 ${enabledCount} 启用 / ${pluginRows.length} 已装`),
-        el('span', 'sc-deep-chip', wsOk ? `本地可读 ${m.workspace?.files ?? 0}${m.workspace?.limited ? '+' : ''} 份文件` : '本地目录未就绪'),
+        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `已扫描 ${ov.totalExtensions ?? 0} 个扩展` : m.inventoryState === 'partial' ? '清单或启用状态不完整' : '宿主清单未读取'),
+        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `记忆插件 ${enabledCount} 启用 / ${pluginRows.length} 已装` : '记忆插件状态未知'),
+        el('span', 'sc-deep-chip', `本地文件 · ${fileLabel}`),
       );
       hero.append(heroTop, heroDesc, heroChips);
       body.append(hero);
@@ -206,7 +233,8 @@ export function makePassivePanel(view) {
         );
         const badges = el('div', 'sc-mem-card-badges');
         badges.append(
-          pill(isNative ? (wsOk ? '文件可读' : '目录异常') : (r.enabled === true ? '主力启用中' : r.enabled === false ? '已装未启用' : '状态未知'), isActive ? 'ok' : 'muted'),
+          r.status === 'load-failed' ? pill('加载失败', 'warn')
+            : pill(isNative ? fileLabel : (r.enabled === true ? '已启用' : r.enabled === false ? '已装未启用' : '状态未知'), isActive ? 'ok' : 'muted'),
         );
         head.append(nameWrap, badges);
         const statLine = el('div', 'sc-mem-card-stat');
@@ -214,7 +242,7 @@ export function makePassivePanel(view) {
           statLine.append(el('span', '', wsRow?.evidence ?? '工作区目录'), el('span', 'sc-mem-stat-tag', '只读核验'));
         } else {
           statLine.append(
-            el('span', '', r.calls > 0 ? `近 ${data.sampleDays} 天调用 ${format(r.calls)} 次${r.failures ? ` · 失败 ${r.failures} 次` : ''}` : '近窗口暂无工具调用'),
+            el('span', '', !Number.isFinite(r.calls) ? '日志覆盖不足，调用次数未知' : r.calls > 0 ? `近 ${data.sampleDays} 天调用 ${format(r.calls)} 次${r.failures ? ` · 失败信号 ${r.failures} 条` : ''}` : '近窗口暂无工具调用'),
             ...(r.medianMs ? [el('span', 'sc-mem-stat-tag', `中位 ${format(Math.round(r.medianMs))} ms`)] : []),
           );
         }
@@ -224,9 +252,9 @@ export function makePassivePanel(view) {
       body.append(card('记忆来源与近期活跃', wall, '只展示本地原生存储与已识别的记忆类扩展，不含无关插件。'));
       const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
       kpiGrid.append(
-        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
-        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
-        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
+        tile('本地原生记忆', fileLabel, wsRow?.evidence ?? '工作区记忆目录'),
+        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '未识别到启用的记忆插件') : '宿主清单未读取，安装状态未知'),
+        tile('近窗口插件调用', enabledCount > 0 && Number.isFinite(ov.pluginCalls) ? `${ov.pluginCallsPartial ? '至少 ' : ''}${format(ov.pluginCalls)} 次` : '未知', ov.pluginFailures > 0 ? `其中 ${ov.pluginFailures} 条有失败信号` : ov.pluginCallsPartial ? '清单或日志覆盖不足' : '仅统计已启用记忆插件的工具调用'),
         tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
       );
       body.append(kpiGrid);
@@ -254,21 +282,26 @@ export function makePassivePanel(view) {
         if (t.triggers) {
           const tool = t.triggers.tool ?? {};
           const auto = t.triggers.privateAuto ?? {};
+          const hitsKnown = tool.hitSamples ?? tool.total;
+          const injectionsKnown = auto.injectedSamples ?? auto.total;
+          const autoRate = injectionsKnown > 0 && Number.isFinite(auto.injected) ? auto.injected / injectionsKnown : null;
           triggerTiles.push(
-            tile('主动检索命中', Number.isFinite(tool.hits) || Number.isFinite(tool.total) ? `${format(tool.hits ?? 0)} / ${format(tool.total ?? 0)}` : '未知', `命中率 ${rate(tool.hitRate)}；命中不等于最终注入`),
-            tile('私聊/自动实注入', Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知', `自动触发 ${format(auto.total ?? 0)} 次 · 实注入率 ${rate(auto.injectedRate ?? (auto.total > 0 ? auto.injected / auto.total : null))}`),
+            tile('主动检索命中', hitsKnown > 0 && Number.isFinite(tool.hits) ? `${format(tool.hits)} / ${format(hitsKnown)}` : '未知',
+              `命中率 ${rate(tool.hitRate)} · 有结果 ${format(hitsKnown)} / ${format(tool.total)} 条`),
+            tile('私聊/自动实注入', injectionsKnown > 0 && Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知',
+              `实注入率 ${rate(autoRate)} · 有标记 ${format(injectionsKnown)} / ${format(auto.total)} 条`),
           );
         }
         body.append(card(t.name, tiles(
           tile('条目样本', format(t.count)),
           tile('检索次数', format(t.retrievals)),
-          tile('返回候选的比例', rate(t.hitRate)),
-          tile('标注为已注入的比例', rate(t.injectedRate)),
+          tile('返回候选的比例', rate(t.hitRate), `有效结果 ${format(t.hitSamples ?? t.retrievals)} 条`),
+          tile('标注为已注入的比例', rate(t.injectedRate), `有效标记 ${format(t.injectedSamples ?? t.retrievals)} 条`),
           tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`),
           ...triggerTiles,
         ), t.detail));
       }
-      body.append(details('观测口径与隐私说明', [...m.limitations, '若仅使用 Coo 原生工作区记忆且本地文件读写正常，无需额外安装第三方记忆插件。']));
+      body.append(details('观测口径与隐私说明', [...m.limitations, '文件可读不代表已写入或已召回。分项日志仅用主动检索判断命中率，群聊自动扫描不参与。旧版日志未区分来源时仅展示综合判断。']));
     }
     function renderContext() {
       const c = data.context;
@@ -278,40 +311,45 @@ export function makePassivePanel(view) {
       const medianInput = isNum(c.estimatedMedianInput) ? c.estimatedMedianInput : null;
       const p90Input = isNum(c.p90Input) ? c.p90Input : null;
       const hasSamples = (c.inputSamples ?? 0) > 0 && p90Input !== null;
-      const exceeds = configured !== null && window !== null && configured > window;
+      const { status: tone, exceeds, tightHeadroom, nearRatio, frequentNear, enough, p90OverTarget } = assessContextFit(c);
       const targetRatio = configured !== null && window !== null ? configured / window : null;
-      const tightHeadroom = !exceeds && targetRatio !== null && targetRatio > 0.9;
-      const nearRatio = (c.inputSamples ?? 0) >= 5 && isNum(c.samplesNearTarget) ? c.samplesNearTarget / c.inputSamples : null;
-      const frequentNear = nearRatio !== null && nearRatio >= 0.15;
       const p90Ratio = c.p90ToWindow ?? (window !== null && p90Input !== null ? p90Input / window : null);
-      const medianRatio = c.medianToWindow ?? (window !== null && medianInput !== null ? medianInput / window : null);
       const pctText = (r) => isNum(r) ? `${Math.round(r * 100)}%` : '--';
       const safeTarget = window !== null ? formatTokenCompact(Math.round(window * 0.9)) : null;
 
       // ---- 1. Hero conclusion card -------------------------------------------------
-      let tone = 'ok', badge = '配置适配';
-      if (exceeds) { tone = 'bad'; badge = '配置超窗'; }
-      else if (tightHeadroom) { tone = 'warn'; badge = '输出余量偏紧'; }
-      else if (frequentNear) { tone = 'warn'; badge = '长对话常撞上限'; }
-      else if (!hasSamples) { tone = 'unknown'; badge = '样本不足'; }
-
-      let conclusion;
+      let badge, conclusion;
       if (exceeds) {
-        conclusion = `不适配：配置目标 ${formatTokenCompact(configured)} 已超出模型窗口 ${formatTokenCompact(window)}，建议降到 ${safeTarget} 以内。`;
+        badge = '配置超窗';
+        conclusion = `配置目标 ${formatTokenCompact(configured)} 超过模型窗口 ${formatTokenCompact(window)}，建议先核对设置并预留输出空间。`;
+      } else if (p90OverTarget) {
+        badge = tightHeadroom ? '输出余量偏紧' : '历史输入高于目标';
+        conclusion = `历史输入 P90 约 ${formatTokenCompact(p90Input)}，超过当前配置目标 ${formatTokenCompact(configured)}。历史请求可能使用其他模型或配置，无法据此确认实际截断。`;
       } else if (tightHeadroom) {
-        conclusion = hasSamples
-          ? `日常够用（中位 ${formatTokenCompact(medianInput)} · P90 ${formatTokenCompact(p90Input)}），但配置目标 ${formatTokenCompact(configured)} 只比模型窗口 ${formatTokenCompact(window)} 少不到 10%；建议调低至 ≤ ${safeTarget} 给输出留缓冲。`
-          : `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}（余量不足 10%），建议调低至 ≤ ${safeTarget} 给输出留缓冲。`;
-      } else if (!hasSamples) {
-        conclusion = '还没有主会话请求输入样本，暂时无法判断上下文在日常使用中是否够用。';
+        badge = '输出余量偏紧';
+        conclusion = `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}，余量不足 10%。可考虑调低至 ≤ ${safeTarget}。`;
+        if (frequentNear) conclusion += ' 近期输入也接近配置目标，调整前请核对交接频率。';
       } else if (frequentNear) {
-        conclusion = `近 ${format(c.inputSamples)} 笔请求中有 ${Math.round(nearRatio * 100)}% 逼近配置上限 ${formatTokenCompact(configured)}，长对话若常断档可适当放宽或更早整理记忆。`;
-      } else if (isNum(medianRatio) && isNum(p90Ratio)) {
-        conclusion = `配置适配：平时中位 ${formatTokenCompact(medianInput)}（占窗 ${pctText(medianRatio)}），高位 P90 ${formatTokenCompact(p90Input)}（占窗 ${pctText(p90Ratio)}），与窗口及目标均留有余量。`;
+        badge = '输入接近目标';
+        conclusion = nearRatio >= 0.15
+          ? `近 ${format(c.inputSamples)} 笔样本中有 ${Math.round(nearRatio * 100)}% 接近或超过配置目标 ${formatTokenCompact(configured)}。`
+          : `输入 P90 已达到配置目标 ${formatTokenCompact(configured)} 的 85% 或以上。`;
+        if (window === null) conclusion += ' 当前模型窗口未知。';
+      } else if (window === null) {
+        badge = '模型窗口未知';
+        conclusion = '没有当前模型的标称窗口，暂不能判断配置是否适配。';
+      } else if (configured === null) {
+        badge = '配置目标未知';
+        conclusion = '未读到有效配置目标，暂不能判断适配性。';
+      } else if (!enough) {
+        badge = '样本不足';
+        conclusion = '至少需要 5 条主会话输入计量和有效的 P90，才能判断近期使用情况。';
       } else {
-        conclusion = '已有请求输入样本，但缺少当前模型标称窗口，无法换算成窗口占比。';
+        badge = '配置适配';
+        conclusion = `本次样本的输入 P90 为 ${formatTokenCompact(p90Input)}，约占当前模型窗口的 ${pctText(p90Ratio)}，未触发接近目标提醒。`;
       }
 
+      if (c.estimatedInputSamples > 0) conclusion += ` 输入样本中有 ${format(c.estimatedInputSamples)} 条为估算。`;
       const hero = el('section', `sc-ctx-hero sc-ctx-hero-${tone}`);
       const heroTop = el('div', 'sc-ctx-hero-top');
       const heroTitle = el('div', 'sc-ctx-hero-title');
@@ -398,11 +436,11 @@ export function makePassivePanel(view) {
       body.append(rulerCard);
 
       // ---- 3. Three focused KPIs ---------------------------------------------------
-      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多');
+      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '用于对照历史请求大小');
       tTarget.classList.add('sc-deep-fact-cool');
       const tP90 = tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`);
       if (p90Input !== null && configured !== null && p90Input > configured) tP90.classList.add('sc-deep-fact-warn');
-      else if (p90Input !== null) tP90.classList.add('sc-deep-fact-ok');
+      else if (tone === 'ok') tP90.classList.add('sc-deep-fact-ok');
       body.append(tiles(
         tTarget,
         tP90,
@@ -414,7 +452,7 @@ export function makePassivePanel(view) {
       drawer.append(el('summary', '', '查看策略参数、极限观测与口径说明'));
       const drawerBody = el('div', 'sc-ctx-drawer-body');
       drawerBody.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
-      drawerBody.append(card('该怎么调整', box(tightHeadroom ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
+      drawerBody.append(card('该怎么调整', box(tightHeadroom && !frequentNear ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
       drawerBody.append(details('观测边界与下一步', [c.summary, ...(c.limitations ?? [])].filter(Boolean)));
       drawer.append(drawerBody);
       body.append(drawer);
@@ -422,8 +460,12 @@ export function makePassivePanel(view) {
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }
       if (notice) body.append(box(notice));
+      if (data.versionNotice?.zh) body.append(box(data.versionNotice.zh));
       ({ tokens: renderTokens, memory: renderMemory, context: renderContext })[view]();
-      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
+      const scope = view === 'memory' && data.memory.telemetry
+        ? '工具与交接近 ' + data.sampleDays + ' 天 · 新增与检索近 ' + (data.memory.sampleDays ?? Math.max(14, data.sampleDays)) + ' 天'
+        : '近 ' + data.sampleDays + ' 天';
+      body.append(el('p', 'sc-pass-muted', scope + ' · ' + data.usage.timezone + ' · 更新于 ' + new Date(data.generatedAt).toLocaleString('zh-CN', { timeZone: data.usage.timezone }) + ' · 仅统计已知样本'));
       body.append(el('p', 'sc-pass-muted', data.disclosure));
     }
     async function load(force) {

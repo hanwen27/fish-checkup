@@ -2,12 +2,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import pkg from '../package.json' with { type: 'json' };
 import { readJsonFile } from './deployment.mjs';
 export interface DeepExecutor {
   /** Local inspection only: no model requests, secrets, user history or writes. */
   inspect(): {
     model: string;
     endpoint?: string;
+    openCodeGo?: boolean;
     blockers?: string[];
     /** Must cover provider, model, effective prompts, pricing and adapter configuration. */
     fingerprint: string;
@@ -43,9 +45,15 @@ export interface DeepExecutor {
     toolCalls?: ToolCall[];
     inputTokens: number;
     outputTokens: number;
-    costCny: number;
+  costCny: number | null;
+  costUsd: number | null;
+  listCostUsd: number | null;
+  allowanceUsd: number | null;
+  estimatedCost?: boolean;
+  billingSource: string | null;
     /** Include failed attempts in accounting. False means transport/provider failure, not a wrong answer. */
     ok: boolean;
+    httpStatus?: number;
     /** Optional sanitized status/error summary when ok is false (never contains secrets or user data). */
     detail?: string;
   }>;
@@ -94,9 +102,13 @@ type IsolatedCase = {
 };
 
 function sanitizeErrorDetail(status: number, raw?: unknown): string {
-  const text = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
-  const safe = text.replace(/(?:Bearer\s+|sk-)[A-Za-z0-9._-]{6,}/gi, '[redacted]').slice(0, 140);
-  return safe ? `HTTP ${status}: ${safe}` : `HTTP ${status}`;
+  // Providers may echo private paths, account details or arbitrary prompt text.
+  const text = typeof raw === 'string' ? raw.slice(0, 1024) : '';
+  const hint = /context.length|context.window|too many tokens/i.test(text) ? '请求长度可能超出模型窗口'
+    : /insufficient.quota|insufficient.balance|credit balance/i.test(text) ? '请核对额度'
+      : /unsupported.*tools?|tools?.*not supported/i.test(text) ? '当前通道可能不支持工具声明'
+        : /model.not.found|unknown model/i.test(text) ? '请核对模型名称与权限' : '';
+  return hint ? `HTTP ${status}（${hint}）` : `HTTP ${status}`;
 }
 
 export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { dataDir: string; homeDir?: string; botDir?: string }): DeepExecutor {
@@ -114,6 +126,7 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
     const model = value?.spec?.model;
     if (typeof model !== 'string' || !model.trim()) throw Error('provider-model-unavailable');
     let endpoint: URL;
+    let openCodeGo = false;
     let protocol: 'openai' | 'anthropic' | 'gemini' = 'openai';
     try {
       endpoint = new URL(value.baseUrl);
@@ -123,7 +136,27 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
       if (kind === 'gemini-gateway' || /robinfrontend-pa\.googleapis\.com$/i.test(endpoint.hostname)) {
         throw Error('provider-protocol-unsupported');
       }
-      if (kind === 'anthropic' || /anthropic\.com$/i.test(endpoint.hostname)) {
+      // Only the official Go host and path get session metadata. Keep the user's
+      // selected Go base, never retry using a metered Console route.
+      const goPath = endpoint.hostname === 'opencode.ai' && /^\/(?:inference|zen)\/go(?:\/|$)/.test(rawPath);
+      if (goPath) {
+        if (endpoint.origin !== 'https://opencode.ai') throw Error('opencode-go-endpoint-unsupported');
+        openCodeGo = true;
+        const base = rawPath.startsWith('/zen/') ? '/zen/go' : '/inference/go';
+        const suffix = rawPath.slice(base.length);
+        if (['/anthropic', '/anthropic/v1', '/anthropic/v1/messages', '/v1/messages'].includes(suffix)
+          || (kind === 'anthropic' && ['', '/v1'].includes(suffix))) {
+          protocol = 'anthropic';
+          endpoint.pathname = base + (base === '/zen/go' && !suffix.startsWith('/anthropic') ? '/v1/messages' : '/anthropic/v1/messages');
+        } else if (['/google', '/google/v1beta', '/v1beta'].includes(suffix)
+          || (['google', 'gemini'].includes(kind) && !suffix)) {
+          protocol = 'gemini';
+          endpoint.pathname = base + (base === '/zen/go' && !suffix.startsWith('/google') ? '' : '/google')
+            + '/v1beta/models/' + encodeURIComponent(model.trim()) + ':generateContent';
+        } else if (['', '/openai', '/openai/v1', '/openai/v1/chat/completions', '/v1', '/v1/chat/completions'].includes(suffix)) {
+          endpoint.pathname = base + (base === '/zen/go' && !suffix.startsWith('/openai') ? '/v1/chat/completions' : '/openai/v1/chat/completions');
+        } else throw Error('opencode-go-endpoint-unsupported');
+      } else if (kind === 'anthropic' || /anthropic\.com$/i.test(endpoint.hostname)) {
         protocol = 'anthropic';
         endpoint.pathname = /\/messages$/.test(rawPath) ? rawPath : `${rawPath || '/v1'}/messages`;
       } else if ((kind === 'gemini' || kind === 'google' || /\/v1beta$/i.test(rawPath)) && !/openai/i.test(rawPath)) {
@@ -135,7 +168,7 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
         endpoint.pathname = /\/chat\/completions$/.test(rawPath) ? rawPath : `${rawPath || '/v1'}/chat/completions`;
       }
     } catch (e) {
-      if (e instanceof Error && e.message === 'provider-protocol-unsupported') throw e;
+      if (e instanceof Error && ['provider-protocol-unsupported', 'opencode-go-endpoint-unsupported'].includes(e.message)) throw e;
       throw Error('provider-endpoint-unavailable');
     }
     let secret = typeof value.secret === 'string' ? value.secret.trim() : (typeof value.apiKey === 'string' ? value.apiKey.trim() : '');
@@ -156,6 +189,11 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
     if (secret && /^[A-Za-z_][A-Za-z0-9_]{2,}$/.test(secret)) {
       const resolved = resolveEnvName(secret);
       if (resolved) secret = resolved;
+      else if (openCodeGo && /(?:_KEY|_TOKEN|_SECRET)$/.test(secret)) throw Error('opencode-go-key-unavailable');
+    }
+    if (!secret && endpoint.hostname === 'opencode.ai') {
+      secret = resolveEnvName('OPENCODE_API_KEY');
+      if (!secret) throw Error(openCodeGo ? 'opencode-go-key-unavailable' : 'provider-key-unavailable');
     }
     if (!secret) {
       for (const key of ['API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) {
@@ -170,7 +208,7 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
     if (!Number.isSafeInteger(contextWindow) || contextWindow < 512) throw Error('context-window-unavailable');
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw Error('provider-output-limit-unavailable');
     const fingerprint = createHash('sha256').update(JSON.stringify({ provider, protocol, model, endpoint: endpoint.href, contextWindow, maxTokens, secret, dataScope })).digest('hex');
-    return { model, protocol, endpoint, secret, contextWindow, maxTokens, fingerprint };
+    return { model, protocol, endpoint, secret, contextWindow, maxTokens, fingerprint, openCodeGo };
   }
   function reserve(testCase: unknown, settings = config()) {
     const value = testCase as IsolatedCase;
@@ -185,14 +223,14 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
     inspect() {
       try {
         const value = config();
-        return { model: value.model, endpoint: value.endpoint.hostname, contextWindow: value.contextWindow, fingerprint: value.fingerprint, capabilities, dataScope };
+        return { model: value.model, ...(value.openCodeGo ? { openCodeGo: true } : {}), endpoint: value.endpoint.hostname, contextWindow: value.contextWindow, fingerprint: value.fingerprint, capabilities, dataScope };
       } catch (error) {
         return { model: '', contextWindow: 0, fingerprint: '', capabilities, dataScope,
           blockers: [error instanceof Error ? error.message : 'provider-config-unavailable'] };
       }
     },
     reserve,
-    async execute({ testCase, reservation, signal }) {
+    async execute({ runId, testCase, reservation, signal }) {
       const settings = config();
       const required = reserve(testCase, settings);
       if (required.inputTokens > reservation.inputTokens || required.outputTokens !== reservation.outputTokens || reservation.maxCostCny < 0) throw Error('reservation-or-context-unavailable');
@@ -201,23 +239,25 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
       const tools = tc.tools ?? [];
       const hasTools = tools.length > 0;
       const msgs = tc.messages.map(({ role, content }) => ({ role, content }));
-      let headers: Record<string, string>;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      // Console Go uses Bearer auth across all three wire formats.
+      if (settings.openCodeGo || settings.protocol === 'openai') headers.Authorization = `Bearer ${settings.secret}`;
+      else if (settings.protocol === 'anthropic') headers['x-api-key'] = settings.secret;
+      else headers['x-goog-api-key'] = settings.secret;
       let payload: Record<string, unknown>;
       if (settings.protocol === 'anthropic') {
         const sysText = msgs.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
         const turns = msgs.filter((m) => m.role !== 'system').map(({ role, content }) => ({ role: role === 'assistant' ? 'assistant' : 'user', content }));
-        headers = { 'Content-Type': 'application/json', 'x-api-key': settings.secret, 'anthropic-version': '2023-06-01' };
+        headers['anthropic-version'] = '2023-06-01';
         payload = { model: settings.model, max_tokens: required.outputTokens, ...(sysText ? { system: sysText } : {}), messages: turns };
         if (hasTools) payload.tools = tools.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters }));
       } else if (settings.protocol === 'gemini') {
         const sysText = msgs.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
         const contents = msgs.filter((m) => m.role !== 'system').map(({ role, content }) => ({ role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] }));
-        headers = { 'Content-Type': 'application/json', 'x-goog-api-key': settings.secret };
         payload = { ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}), contents, generationConfig: { maxOutputTokens: required.outputTokens } };
         if (hasTools) payload.tools = [{ functionDeclarations: tools }];
       } else {
         const useCompletionCap = /^(?:o[134](?:-|$)|gpt-5)/i.test(settings.model.trim());
-        headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.secret}` };
         payload = { model: settings.model, messages: msgs, stream: false };
         if (useCompletionCap) payload.max_completion_tokens = required.outputTokens;
         else payload.max_tokens = required.outputTokens;
@@ -226,15 +266,20 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
           if (tc.toolChoice === 'auto') payload.tool_choice = 'auto';
         }
       }
+      if (settings.openCodeGo) {
+        if (typeof runId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(runId)) throw Error('invalid-run-id');
+        headers['User-Agent'] = pkg.name + '/' + pkg.version;
+        headers['x-opencode-session'] = runId;
+      }
       const response = await fetch(settings.endpoint, {
         method: 'POST', redirect: 'error', signal, headers, body: JSON.stringify(payload),
       });
-      const clientRejected = !response.ok && [400, 401, 403, 404].includes(response.status);
       let value: any;
       let toolCalls: ToolCall[] = [];
       try { value = await response.json(); } catch {
-        if (clientRejected) {
-          return { ok: false, text: '', inputTokens: 0, outputTokens: 0, costCny: 0, detail: sanitizeErrorDetail(response.status, '接口返回非 JSON 响应（请检查 Base URL 路径）'), ...(hasTools ? { toolCalls } : {}) };
+        if (!response.ok) {
+          return { ok: false, httpStatus: response.status, text: '', inputTokens: NaN, outputTokens: NaN, costCny: null, costUsd: null, listCostUsd: null, allowanceUsd: null, billingSource: null,
+            detail: `HTTP ${response.status}（接口返回非 JSON 响应）`, ...(hasTools ? { toolCalls } : {}) };
         }
         throw Error('provider-response-invalid');
       }
@@ -268,12 +313,25 @@ export function createBuiltinIsolatedExecutor({ dataDir, homeDir, botDir }: { da
         rawIn = value?.usage?.prompt_tokens;
         rawOut = value?.usage?.completion_tokens;
       }
-      const inTok = Number.isSafeInteger(rawIn) && (rawIn as number) >= 0 ? (rawIn as number) : (clientRejected ? 0 : NaN);
-      const outTok = Number.isSafeInteger(rawOut) && (rawOut as number) >= 0 ? (rawOut as number) : (clientRejected ? 0 : NaN);
+      const inTok = Number.isSafeInteger(rawIn) && (rawIn as number) >= 0 ? (rawIn as number) : NaN;
+      const outTok = Number.isSafeInteger(rawOut) && (rawOut as number) >= 0 ? (rawOut as number) : NaN;
+      // The meaning and currency of a generic provider's usage.cost are unspecified.
+      const usage = settings.protocol === 'gemini' ? value?.usageMetadata : value?.usage;
+      const receipt = settings.endpoint.origin === 'https://opencode.ai' ? usage : undefined;
+      const meta = receipt?.opencode;
+      const amount = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+      const estimatedCost = meta?.estimated === true;
+      const costUsd = meta?.estimated === undefined || meta.estimated === false ? amount(receipt?.cost) : null;
+      const listCostUsd = amount(meta?.list_cost);
+      const allowanceUsd = settings.openCodeGo ? amount(meta?.allowance) : null;
+      const rawBillingSource = meta?.billing_source;
+      const billingSource = typeof rawBillingSource === 'string' && ['free', 'balance', 'go', 'go-plus', 'byok'].includes(rawBillingSource) ? rawBillingSource : null;
       const ok = response.ok && (typeof text === 'string' || (hasTools && toolCalls.length > 0));
       const errMsg = value?.error?.message ?? value?.message ?? (typeof value?.error === 'string' ? value.error : '');
       const detail = ok ? undefined : (!response.ok ? sanitizeErrorDetail(response.status, errMsg) : '响应缺少有效文本内容');
-      return { ok, text: typeof text === 'string' ? text : '', inputTokens: inTok, outputTokens: outTok, costCny: 0, ...(detail ? { detail } : {}), ...(hasTools ? { toolCalls } : {}) };
+      return { ok, ...(!response.ok ? { httpStatus: response.status } : {}), text: typeof text === 'string' ? text : '', inputTokens: inTok, outputTokens: outTok,
+        costCny: null, costUsd, listCostUsd, allowanceUsd, billingSource, ...(estimatedCost ? { estimatedCost } : {}),
+        ...(detail ? { detail } : {}), ...(hasTools ? { toolCalls } : {}) };
     },
   };
 }

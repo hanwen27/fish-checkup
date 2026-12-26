@@ -156,7 +156,7 @@ export function scanFishBagu({ workspaceDir = '', companionName = 'Coo', sampleD
     : status === 'warn'
       ? en ? `Recent records contain ${hitCount} phrase-pattern hits; review the examples in context.` : `近期记录发现 ${hitCount} 处表达模式命中，建议结合上下文查看示例。`
       : hitCount > 0
-        ? (en ? `Only ${hitCount} isolated pattern match across ${samples.length} samples; tone stays natural.` : `近期仅偶见 ${hitCount} 处类似表达，整体还算自然（${samples.length} 条样本）。`)
+        ? (en ? `Found ${hitCount} isolated pattern match across ${samples.length} samples, below the alert threshold.` : `近期偶见 ${hitCount} 处类似表达，未触发提醒（${samples.length} 条样本）。`)
         : (en ? `No obvious phrase-pattern hits in recent records (${samples.length} samples).` : `近期记录未发现明显套话模式（${samples.length} 条样本）。`);
   const rulesSummary = FISH_BAGU_RULES.map(rule => ({ id: rule.id, label: rule[en ? 'en' : 'zh'], count: counts.get(rule.id) })).filter(row => row.count).sort((a, b) => b.count - a.count);
   return { state, status, sampleDays, scannedFiles, scannedSamples: samples.length, hitCount, fishyCount, headline, rulesSummary, snippets, limitations: en ? 'Scans only recent local saved records; it does not read private main-session archives or call a model (0 tokens).' : '仅扫描近期本地已落盘记录；不读取主会话隐私原库、不调用模型（0 Token）。' };

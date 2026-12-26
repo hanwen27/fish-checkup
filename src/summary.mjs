@@ -51,22 +51,28 @@ export function buildSummary(hardware, language = 'zh') {
   const dims = hardware?.dimensions ?? [];
   const levelKey = hardware?.levelKey ?? 'insufficient';
 
-  const scored = dims.filter((d) => Number.isFinite(d.score));
-  // 按「痛」排序；并列时按权重大的在前（影响面更广）。
-  const ranked = [...scored].sort((a, b) => severity(b) - severity(a) || (b.weight ?? 0) - (a.weight ?? 0));
-
-  // 全都没问题时不硬凑三条——只挑最弱的放前面，标注「也还行」。
-  const top = ranked.slice(0, 3).map((d) => brief(d, lang));
-  const rest = ranked.slice(3).map((d) => brief(d, lang));
+  // 先看明确异常，再看下滑。总分再高也不能覆盖单项告警。
+  const priority = (d) => d.state === 'bad' ? 3 : d.state === 'warn' ? 2 : d.needsAttention ? 1 : 0;
+  const ranked = dims.filter((d) => Number.isFinite(d.score))
+    .sort((a, b) => severity(b) - severity(a) || (b.weight ?? 0) - (a.weight ?? 0))
+    .map((d) => brief(d, lang))
+    .sort((a, b) => priority(b) - priority(a));
+  const top = ranked.slice(0, 3);
+  const rest = ranked.slice(3);
   const unknown = dims.filter((d) => !Number.isFinite(d.score)).map((d) => brief(d, lang));
+  const first = ranked[0];
+  const concern = first?.needsAttention ? first : null;
+  const stateWord = concern
+    ? (zh ? `先看${concern.title}` : `Check ${concern.title}`)
+    : unknown.length && first
+      ? (zh ? '部分记录不足' : 'Partial data')
+      : STATE_WORD[lang][levelKey] ?? STATE_WORD[lang].insufficient;
+  const tone = concern ? (concern.state === 'bad' || levelKey === 'poor' ? 'strain' : 'warm')
+    : unknown.length ? 'muted' : TONE[levelKey] ?? 'muted';
+  const sentence = composeSentence({ zh, concern, count: ranked.length, missing: unknown.length });
+  const detail = composeDetail({ zh, scored: ranked, unknown });
 
-  const stateWord = STATE_WORD[lang][levelKey] ?? STATE_WORD[lang].insufficient;
-  const worst = ranked[0] ?? null;
-
-  const sentence = composeSentence({ zh, levelKey, stateWord, worst, scored, unknown });
-  const detail = composeDetail({ zh, ranked, scored, unknown });
-
-  // 只在确实偏弱（bad/warn）的维度里给建议，最多三条。
+  // 对告警或明显下降的维度给出建议，最多三条。
   const care = [...top, ...rest]
     .filter((d) => d.needsAttention)
     .slice(0, 3)
@@ -74,7 +80,7 @@ export function buildSummary(hardware, language = 'zh') {
     .filter((c) => c.body);
 
   return {
-    tone: TONE[levelKey] ?? 'muted',
+    tone,
     levelKey,
     stateWord,
     sentence,
@@ -110,86 +116,37 @@ function brief(dim, lang) {
   };
 }
 
-/** 维度标题按语言取；配置里只有中文，英文环境回落到 DIM_TITLES。 */
-function titleOf(dim, lang) {
-  return DIM_TITLES[lang]?.[dim.id] ?? dim.title;
-}
-
-/** 一句话结论：点出最该看的那一件。状态词已经单独显示了，句子里不再重复。 */
-function composeSentence({ zh, levelKey, stateWord, worst, scored, unknown }) {
-  if (!worst) {
-    if (unknown.length > 0) {
-      return zh
-        ? '这次几乎没读到数据，暂时给不出结论。'
-        : 'Almost no data this time, so no verdict yet.';
+/** 缺样本和已知告警分别说明，避免总分掩盖异常。 */
+function composeSentence({ zh, concern, count, missing }) {
+  if (!count) return zh ? '缺少可评分的数据，暂时无法判断。' : 'Too little data to score this checkup.';
+  if (concern) {
+    const { title, score, delta, state } = concern;
+    if (state === 'ok' && Number.isFinite(delta) && delta < 0) {
+      const drop = Math.round(-delta);
+      return zh ? `${title}比之前下降了 ${drop} 分，建议核对最近的变化。`
+        : `${title} dropped by ${drop} points. Check what changed recently.`;
     }
-    return zh ? '一切正常。' : 'All clear.';
+    return zh ? `${title}（${Math.round(score)} 分）值得优先核对。`
+      : `Check ${title} first (${Math.round(score)} points).`;
   }
-  const name = titleOf(worst, zh ? 'zh' : 'en');
-  const lead = levelKey === 'solid' || levelKey === 'good'
-    ? (zh ? '' : '')
-    : '';
-
-  // 掉得厉害就直说在往下掉——「变坏」比「现在多少」更该被看见。
-  const falling = Number.isFinite(worst.delta) && worst.delta <= -8;
-  if (falling) {
-    const abs = Math.round(Math.abs(worst.delta));
-    if (levelKey === 'solid' || levelKey === 'good') {
-      return zh
-        ? `整体还稳，唯独${name}近几天降了 ${abs} 分，值得先看一眼。`
-        : `Overall steady, though ${name} dipped ${abs} points recently—worth a look.`;
-    }
-    return zh
-      ? `${name}在往下掉，比之前低了 ${abs} 分${worstNote(worst, zh)}`
-      : `${name} is sliding — ${abs} points below where it was${worstNote(worst, false)}`;
-  }
-
-  if (levelKey === 'solid' || levelKey === 'good') {
-    return zh
-      ? `最弱的一项是${name}（${Math.round(worst.score)} 分），也在正常范围里。`
-      : `The weakest area is ${name} (${Math.round(worst.score)}), still within range.`;
-  }
-
-  // 英文版没有本地化的 headline（那是在 hardware.mjs 里按中文生成的），别把中文漏出来。
-  if (!zh) {
-    return `The weak spot is ${name}, at ${Math.round(worst.score)}.`;
-  }
-  return `${lead}${name}这块还能再顺一点：${stripPeriod(worst.headline)}。`;
+  return missing
+    ? (zh ? `已评分的 ${count} 项未见明显异常，另有 ${missing} 项数据不足。` : `No alerts in ${count} scored areas. ${missing} lacked data.`)
+    : (zh ? '已检查的项目未见明显异常。' : 'No alerts in the areas checked.');
 }
 
-function worstNote(dim, zh) {
-  if (dim.state !== 'bad') return zh ? '。' : '.';
-  return zh ? '，已经到「有问题」那档。' : ', now in issue territory.';
-}
-
-function composeDetail({ zh, ranked, scored, unknown }) {
-  const lang = zh ? 'zh' : 'en';
+function composeDetail({ zh, scored, unknown = [] }) {
   const parts = [];
-  if (unknown.length > 0) {
-    parts.push(zh
-      ? `${unknown.map((d) => d.title).join('、')} 这次没读到足够数据，没算进来。`
-      : `${unknown.map((d) => d.title).join(', ')} lacked data and were excluded.`);
+  if (unknown.length) {
+    const names = unknown.map((d) => d.title).join(zh ? '、' : ', ');
+    parts.push(zh ? `${names}数据不足，未计入总分。` : `${names} lacked data and were excluded.`);
   }
-  const weak = scored.filter((d) => d.state !== 'ok');
-  const strong = scored.filter((d) => d.state === 'ok');
-  // 有问题的项数必须一直说出来——只写「谁还稳」会让人以为没别的事了。
-  if (weak.length > 0) {
-    parts.push(zh
-      ? `${weak.length} 项还能更好，具体依据见下方。`
-      : `${weak.length} areas could improve. See the evidence below.`);
-  }
-  if (strong.length > 0) {
-    if (weak.length > 0) {
-      parts.push(zh
-        ? `${strong.map((d) => titleOf(d, lang)).join('、')} 还稳。`
-        : `${strong.map((d) => titleOf(d, lang)).join(', ')} remain steady.`);
-    } else if (scored.length > 0) {
-      parts.push(zh
-        ? `共 ${scored.length} 项，全部在可接受范围。`
-        : `All ${scored.length} areas are acceptable.`);
-    }
-  } else if (weak.length === 0 && ranked.length === 0) {
-    parts.push(zh ? '这次没有可判的维度。' : 'No scored dimensions this time.');
+  const count = scored.filter((d) => d.needsAttention).length;
+  if (count) parts.push(zh ? `${count} 项值得留意，具体依据见下方。` : `${count} areas need attention. See the evidence below.`);
+  else if (!scored.length) parts.push(zh ? '这次没有可判的维度。' : 'No scored dimensions this time.');
+  const steady = scored.filter((d) => !d.needsAttention);
+  if (steady.length) {
+    const names = steady.map((d) => d.title).join(zh ? '、' : ', ');
+    parts.push(zh ? `${names}未见明显异常。` : `No alerts for ${names}.`);
   }
   return parts.join(' ');
 }

@@ -1,6 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { assessContextFit } from '../src/context-fit.mjs';
 const root = new URL('../', import.meta.url);
-const source = readFileSync(new URL('src/passive-webui.mjs', root), 'utf8').replace('export function', 'function');
+const source = readFileSync(new URL('src/passive-webui.mjs', root), 'utf8').replace('export function', 'function')
+  .replace("import { assessContextFit } from './context-fit.mjs';", () => assessContextFit.toString());
 const start = '/* PASSIVE_UI_START */', end = '/* PASSIVE_UI_END */';
 const file = new URL('dist/webui.js', root);
 let ui = readFileSync(file, 'utf8');

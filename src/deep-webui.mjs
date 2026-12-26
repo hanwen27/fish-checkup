@@ -24,6 +24,8 @@ export function makeDeepCheckupPanel() {
         'provider-model-unavailable': '检测失败：当前提供方缺少 spec.model 模型名称。',
         'provider-endpoint-unavailable': '检测失败：当前提供方缺少有效的 baseUrl 端点。',
         'provider-protocol-unsupported': '无法检测：当前提供方使用专用/OAuth 私有协议，暂不支持直接测试（支持 OpenAI 兼容、Anthropic 官方与 Gemini 官方 API Key 接口）。',
+        'opencode-go-key-unavailable': '未找到 OpenCode Go 专用密钥。请核对提供方密钥或 OPENCODE_API_KEY。可先复制 AI 排障包。',
+        'opencode-go-endpoint-unsupported': '当前 OpenCode Go 地址不适用于此深检。请核对 HTTPS 地址及接口类型，可先用本地初筛。',
         'provider-key-unavailable': '检测失败：当前提供方缺少可用 API 密钥（请检查 secret 或 .env 配置）。',
         'context-window-unavailable': '检测失败：当前提供方缺少有效的 spec.contextWindow。',
         'provider-output-limit-unavailable': '检测失败：当前提供方缺少有效的 spec.maxTokens。',
@@ -32,11 +34,18 @@ export function makeDeepCheckupPanel() {
         'preflight-expired': '预检已过期，请重新预检并确认。',
         'configuration-changed': '模型或配置已变化，需重新预检。',
         'consent-required': '开始前需要明确确认本次数据范围与 Token 上限。',
-        'usage-unavailable': '检测失败：连续多题未返回有效用量或接口异常，已暂停后续请求。',
+        'usage-unavailable': '本次请求缺少完整用量，已暂停后续请求。请先核对服务商用量。',
+        'provider-auth': '服务商拒绝访问，已暂停。请核对模型权限、认证方式与密钥配置。',
+        'provider-rate-limit': '服务商限流或额度不足，已暂停。请查看服务商用量与限额，稍后再试。',
+        'provider-server-error': '服务商或网关暂时不可用，已暂停。请先核对服务状态。',
+        'usage-review-required': '请先核对服务商用量并勾选确认。',
+        'usage-review-stale': '这条记录已变化，请刷新后再核对。',
+        'legacy-owner-unknown': '旧版记录无法确认检测是否仍在运行，请先核实原实例已退出。',
         'request-failed': '检测失败：连续多题接口拒绝或报错，已暂停后续请求。',
-        'request-timeout': '检测失败：连续多题请求超时（超过 120 秒未返回），已暂停后续请求。',
+        'request-timeout': '请求超过 120 秒未返回，已暂停后续请求。',
         'storage-unavailable': '检测失败：无法可靠保存检测状态，检测未继续。',
         'storage-invalid': '现有检测记录损坏或无法读取，核对完成前不能启动新检测。',
+        'storage-changed': '本地记录已变化。请在原实例核对用量，重新加载插件后再预检。',
         'user-stopped': '用户请求停止。', 'process-restarted': '进程曾重启，在途用量可能尚未回报。',
         'budget-reached': '达到本次运行保护上限。', 'already-running': '已有检测正在运行。',
         'previous-usage-unsettled': '上次运行仍有未结算用量，核对完成前不能启动新检测。',
@@ -51,7 +60,7 @@ export function makeDeepCheckupPanel() {
       };
       const explain = (code) => reasonNames[code] ?? (String(code ?? '').startsWith('capability-') ? '执行器缺少强制隔离、计量或停止能力。' : '无法完成操作，请检查执行器状态后重新预检。');
       const num = (value) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '待核算';
-      const active = () => ['running', 'stopping'].includes(status?.run?.state);
+      const active = () => !status?.legacyVersion && ['running', 'stopping'].includes(status?.run?.state);
       ctx.root.classList.add('sc-panel');
       const root = make('div', 'sc-root sc-deep-root');
       ctx.root.append(root);
@@ -145,7 +154,49 @@ export function makeDeepCheckupPanel() {
         return section('记忆检测范围', content, '原生记忆与插件分别列明');
       }
 
+      function renderUsageReview(content) {
+        const run = status?.run;
+        const legacyVersion = status?.legacyVersion;
+        if (!run || (!run.unsettled && !legacyVersion) || active()) return;
+        if (run.reviewedAt != null) {
+          content.append(note('已确认核对过上次用量，未回报部分仍为未知。新一轮需单独授权。'));
+          return;
+        }
+        const body = make('div', 'sc-deep-card-body');
+        const when = new Date(run.startedAt).toLocaleString('zh-CN');
+        body.append(make('p', 'sc-deep-footnote', `${when} · ${run.model || '上次检测'} · 已回报输入 ${num(run.usage.inputTokens)} / 输出 ${num(run.usage.outputTokens)} Token`));
+        if (legacyVersion) body.append(note('旧版记录无法判断检测是否仍在运行。请确认共用此目录的旧版实例均已退出，重新打开前请统一升级。', true));
+        if (run.unsettled) body.append(note(`未回报部分的实际用量未知。预留上限为输入 ${num(run.unsettled.inputTokens)} / 输出 ${num(run.unsettled.outputTokens)} Token，请对照服务商账单或用量记录核查。`, true));
+        const consent = make('label', 'sc-deep-consent');
+        const check = make('input', 'sc-usage-reviewed');
+        check.type = 'checkbox'; check.checked = false; check.disabled = busy;
+        const confirm = button('确认核对并重新预检', async () => {
+          if (busy || !check.checked || active()) return;
+          busy = true; error = ''; preflight = null; paint();
+          try {
+            await call('deepReviewUsage', [{ runId: run.id, acknowledged: true,
+              ...(legacyVersion ? { legacyStoppedVersion: legacyVersion } : {}) }]);
+            status = await call('deepStatus');
+            if (!active()) await prepare();
+          } catch (failure) {
+            error = explain(failure.message);
+            try { status = await call('deepStatus'); } catch { /* retain the last known record */ }
+          } finally {
+            busy = false;
+            if (!ctx.signal.aborted) paint();
+          }
+        }, true, true);
+        check.addEventListener('change', () => { confirm.disabled = busy || !check.checked; }, { signal: ctx.signal });
+        const confirmation = (legacyVersion ? '我已确认共用目录的旧版实例均已退出。' : '')
+          + (run.unsettled ? '我已核对服务商记录，了解这部分仍可能计费。' : '')
+          + '仅更新记录并重新预检，不补发请求。';
+        consent.append(check, make('span', '', confirmation));
+        body.append(consent, confirm);
+        content.append(section('核对上次用量', body, '不会自动启动'));
+      }
+
       function renderPreflight(content) {
+        renderUsageReview(content);
         const budget = make('div', 'sc-deep-budget-grid sc-deep-preflight-grid');
         const plan = preflight?.plan;
         const compactTok = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? num(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
@@ -153,16 +204,17 @@ export function makeDeepCheckupPanel() {
         fModel.classList.add('sc-deep-fact-accent');
         const fReq = fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试');
         fReq.classList.add(plan ? 'sc-deep-fact-cool' : 'sc-deep-fact-muted');
-        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限');
+        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '预留量为估算，实际用量以回执为准');
         fTok.classList.add(plan ? 'sc-deep-fact-warn' : 'sc-deep-fact-muted');
         budget.append(fModel, fReq, fTok);
         const suiteMeta = [
-          { key: 'context', label: '上下文', count: 3, color: 'var(--sc-cool, #4f9ef8)' },
-          { key: 'instructions', label: '指令', count: 4, color: 'var(--sc-accent, #4fd1a5)' },
-          { key: 'working-memory', label: '事实', count: 4, color: '#9b87f5' },
-          { key: 'comprehension', label: '逻辑', count: 6, color: 'var(--sc-warm, #eab078)' },
-          { key: 'tool-calling', label: '工具', count: 6, color: '#ec7c92' },
-        ];
+          { key: 'context', label: '上下文', color: 'var(--sc-cool, #4f9ef8)' },
+          { key: 'instructions', label: '指令', color: 'var(--sc-accent, #4fd1a5)' },
+          { key: 'working-memory', label: '事实', color: '#9b87f5' },
+          { key: 'comprehension', label: '逻辑', color: 'var(--sc-warm, #eab078)' },
+          { key: 'tool-calling', label: '工具', color: '#ec7c92' },
+        ].map(s => ({ ...s, count: status?.suiteCounts?.[s.key] ?? 0 }));
+        const suiteSize = suiteMeta.reduce((sum, s) => sum + s.count, 0);
         const activeSuite = suiteMeta.filter((s) => selected.has(s.key));
         const totalSuite = activeSuite.reduce((sum, s) => sum + s.count, 0);
         const suiteBar = make('div', 'sc-deep-suite-wrap');
@@ -182,16 +234,52 @@ export function makeDeepCheckupPanel() {
         if (totalSuite > 0) suiteBar.append(barTrack, barLegend);
         const modeChips = make('div', 'sc-deep-hero-meta');
         modeChips.append(
-          make('span', 'sc-deep-chip', `合成题库 · 已选 ${totalSuite} / 23 题`),
+          make('span', 'sc-deep-chip', suiteSize ? `合成题库 · 已选 ${totalSuite} / ${suiteSize} 题` : `合成题库 · 已选 ${selected.size} 组`),
           make('span', 'sc-deep-chip', '隔离保护 · 不写持久记忆'),
           make('span', 'sc-deep-chip', '工具权限 · 禁用'),
         );
         const step1 = make('div', 'sc-deep-card-body');
         step1.append(budget, ...(totalSuite > 0 ? [suiteBar] : []), modeChips);
         content.append(section('1. 模型与题库分布', step1, '预检不调用模型'));
+        if ((preflight?.capability ?? status?.capability)?.openCodeGo) {
+          content.append(note('已识别 OpenCode Go 地址，未验证订阅权限或额度。官方说明面向典型编程助手流量，合成体检题是否适用尚未确认。确认规则前不要发起真实请求。开启余额支付后，超额可能扣费。', true));
+        }
         if (preflight && !preflight.ready) {
           const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
-          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
+          const messages = blockers.filter(code => !(code === 'previous-usage-unsettled' && status?.run?.unsettled)
+            && !(code === 'legacy-owner-unknown' && status?.legacyVersion));
+          if (messages.length) content.append(note([...new Set(messages.map(explain))].join(' '), true));
+          if (!status?.capability?.ready) {
+            const altBody = make('div', 'sc-deep-card-body');
+            altBody.append(make('p', 'sc-deep-footnote', '当前无法启动深度体检。你仍可以使用下方工具排查本机问题。'));
+            const altActions = make('div', 'sc-deep-actions');
+            let resetCopy;
+            const copyPackBtn = button('复制 AI 排障包', async () => {
+              clearTimeout(resetCopy);
+              copyPackBtn.disabled = true;
+              copyPackBtn.textContent = '正在生成排障包…';
+              try {
+                const clipboard = globalThis.navigator?.clipboard;
+                if (!clipboard?.writeText) throw Error('clipboard-unavailable');
+                const pack = await call('agentPack', ['zh']);
+                if (ctx.signal.aborted) return;
+                if (!pack.text) throw Error('empty-pack');
+                await clipboard.writeText(pack.text);
+                copyPackBtn.textContent = '已复制排障包 ✓';
+              } catch {
+                copyPackBtn.textContent = '复制失败，点击重试';
+              } finally {
+                copyPackBtn.disabled = false;
+                if (!ctx.signal.aborted) resetCopy = ctx.timeout(() => { copyPackBtn.textContent = '复制 AI 排障包'; }, 3000);
+              }
+            }, true);
+            copyPackBtn.setAttribute('aria-live', 'polite');
+            const goMentalBtn = button('去心理体检 / 奇遇小测', () => ctx.navigate?.('mental-checkup'));
+            const goHwBtn = button('回运行健康总览', () => ctx.navigate?.('hardware'));
+            altActions.append(copyPackBtn, goMentalBtn, goHwBtn);
+            altBody.append(altActions);
+            content.append(section('当前通道可用替代方案', altBody, '不挑通道 · 立即可用'));
+          }
         }
 
         const groups = make('div', 'sc-deep-card-body');
@@ -202,9 +290,9 @@ export function makeDeepCheckupPanel() {
           input.addEventListener('change', () => { input.checked ? selected.add(key) : selected.delete(key); invalidate(); paint(); }, { signal: ctx.signal });
           const copy = make('div'); copy.append(make('b', '', name), make('small', '', {
             context: '2K–16K 长文埋点，测漏看率',
-            instructions: '纯 JSON + 4 轮诱导，测规则服从',
+            instructions: '纯 JSON + 干扰指令，测规则服从',
             'working-memory': '同轮当场改口，测即时更新',
-            comprehension: '反话/矛盾/因果 4 题，测逻辑',
+            comprehension: '筛选、反话、矛盾与排序，测逻辑',
             'tool-calling': '虚构假工具，测传参与克制',
           }[key])); row.append(input, copy); optGrid.append(row);
         }
@@ -227,7 +315,7 @@ export function makeDeepCheckupPanel() {
         const check = make('input'); check.type = 'checkbox'; check.disabled = busy || active() || !preflight?.ready;
         const launch = button('开始深度体检', () => void start(), true, true);
         check.addEventListener('change', () => { launch.disabled = !check.checked || !preflight?.ready || busy; }, { signal: ctx.signal });
-        consent.append(check, make('span', '', '我已知晓本次测试会向所选模型发送合成材料并消耗少量 Token，确认按上述范围开始。'));
+        consent.append(check, make('span', '', '我确认按上述范围向所选模型发送合成材料。测试消耗 Token，服务方可能计费。'));
         const actions = make('div', 'sc-deep-actions');
         const refresh = button(busy ? '正在预检…' : '重新预检', () => void refreshPreflight(), false, busy || active() || !selected.size);
         actions.append(launch, refresh);
@@ -246,7 +334,7 @@ export function makeDeepCheckupPanel() {
           'Token 与运行占用：启动后会消耗 Token 与账号额度，预留不是实耗，未回报用量不记为零。',
           '隔离与副作用边界：不写入持久记忆、不调用工具、不自动重试。',
           '停止与异常：停止只阻止后续请求，已发送的请求可能继续消耗 Token；关闭页面不会停止任务。',
-          '结果用途与记录：仅描述当前配置下的少量合成样本，本地仅保留最近一轮题号、判定与计量。',
+          '结果用途与记录：仅描述当前配置下的少量合成样本。本地保留最近一轮报告，另存手动核对的用量记录。',
         ]) {
           const split = text.indexOf('：');
           if (split < 0) { moreBody.append(make('p', '', text)); continue; }
@@ -261,18 +349,29 @@ export function makeDeepCheckupPanel() {
       function renderRun(content) {
         const run = status?.run;
         if (!run) { content.append(note('尚无检测记录。请先完成预检并明确确认。')); return; }
+        if (status.legacyVersion) { renderUsageReview(content); return; }
         const intro = make('div', 'sc-deep-intro'); intro.append(make('h2', '', states[run.state] ?? '状态未知'), make('p', '', `运行编号 ${run.id} · 方法 ${run.method} · 当前项目 ${run.current ?? '无在途项目'}`)); content.append(intro);
         const stats = make('div', 'sc-deep-budget-grid sc-deep-usage-grid');
-        stats.append(fact('已发请求', `${run.requests} / ${run.totals.requests}`), fact('输入 Token', num(run.usage.inputTokens)), fact('输出 Token', num(run.usage.outputTokens)), fact('累计 Token', num(run.usage.inputTokens + run.usage.outputTokens), '已回报输入 + 输出；不包含未知用量'));
-        content.append(section('实时消耗', stats, run.usage.complete ? '已回报用量' : '存在未回报用量'));
+        const cost = status.report?.costSummary ?? '缺少费用回报，金额未知';
+        stats.append(fact('已发请求', `${run.requests} / ${run.totals.requests}`), fact('输入 Token', num(run.usage.inputTokens)), fact('输出 Token', num(run.usage.outputTokens)), fact('累计 Token', num(run.usage.inputTokens + run.usage.outputTokens), '已回报输入 + 输出；不包含未知用量'), fact('服务端费用回报', cost));
+        content.append(section('已回报消耗', stats, run.usage.complete && !run.unsettled ? '已回报用量' : '存在未回报用量'));
         if (run.reason) {
           const reasonText = run.reasonDetail ? `${explain(run.reason)}（具体原因：${run.reasonDetail}）` : explain(run.reason);
           content.append(note(reasonText, true));
         }
         if (run.unsettled) content.append(note(`尚未回报用量的请求预留：输入 ${num(run.unsettled.inputTokens)} / 输出 ${num(run.unsettled.outputTokens)} Token。这是上限，不是实耗；不能把未知用量算成零。`, true));
+        if (run.unsettled && !active() && run.reviewedAt == null) {
+          content.append(button('去核对上次用量', () => { stage = 'preflight'; paint(); }, true));
+        }
         const progress = make('progress', 'sc-deep-native-progress'); progress.max = run.totals.requests; progress.value = run.results.length; progress.setAttribute('aria-label', '已完成请求比例'); content.append(progress);
-        const actions = make('div', 'sc-deep-actions'); actions.append(button(run.state === 'stopping' ? '等待在途请求结算' : '停止测试', () => void stop(), false, busy || !active() || run.state === 'stopping'));
-        actions.append(make('span', 'sc-deep-footnote', '停止阻止后续请求，在途请求可能继续消耗 Token。关页后任务继续。')); content.append(actions);
+        const actions = make('div', 'sc-deep-actions');
+        const observing = run.state === 'running' && status.canStop === false;
+        actions.append(button(run.state === 'stopping' ? '等待在途请求结算' : '停止测试',
+          () => void stop(), false, busy || !active() || observing || run.state === 'stopping'));
+        actions.append(make('span', 'sc-deep-footnote', observing
+          ? '此处仅显示进度。如需停止，请回到发起检测的实例。'
+          : '停止阻止后续请求，在途请求可能继续消耗 Token。关页后任务继续。'));
+        content.append(actions);
       }
 
       function renderReport(content) {
@@ -284,51 +383,48 @@ export function makeDeepCheckupPanel() {
         const totInvalid = report.groups.reduce((s, g) => s + (g.invalid || 0), 0);
         const totValid = report.groups.reduce((s, g) => s + (g.valid || 0), 0);
         const totPlanned = report.groups.reduce((s, g) => s + (g.planned || 0), 0);
-        const allOk = run.state === 'completed' && totValid > 0 && totFail === 0 && totInvalid === 0 && totPass === totPlanned;
-        const passRate = totValid > 0 ? totPass / totValid : 0;
-        const anyGroupSevere = report.groups.some((g) => g.valid > 0 && g.fail >= Math.max(2, Math.ceil(g.valid * 0.5)));
-        const realProblem = ['failed', 'interrupted'].includes(run.state) || (totFail > 0 && (passRate < 0.8 || anyGroupSevere));
-        const minorVariance = totFail > 0 && !realProblem;
-        const tone = allOk ? 'ok' : realProblem ? 'bad' : 'warn';
-        const headlineText = allOk
-          ? `鱼鱼状态很好 · 全部 ${totPass} 题通过`
-          : minorVariance
-            ? `鱼鱼状态正常 · 偶发 ${totFail} 题小波动${totInvalid > 0 ? ` · ${totInvalid} 题无法答题` : ''}（通过 ${totPass} / ${totPlanned}）`
-            : totFail > 0 && totInvalid > 0
-              ? `有 ${totFail} 题表现异常 · ${totInvalid} 题无法答题（通过 ${totPass} / ${totPlanned}）`
-              : totFail > 0
-                ? `有 ${totFail} 题表现异常，建议排查（通过 ${totPass} / ${totPlanned}）`
-                : totInvalid > 0
-                  ? `已测 ${totPass} 题均正常 · ${totInvalid} 题暂时无法答题`
-                  : `${states[run.state] ?? run.state}（已通过 ${totPass} / ${totPlanned}）`;
+        const allOk = run.state === 'completed' && totValid > 0 && totPass === totPlanned && !totFail && !totInvalid;
+        const untested = Math.max(0, totPlanned - totValid - totInvalid);
+        const tone = allOk ? 'ok' : totFail > 0 ? 'bad' : 'warn';
+        const headlineText = allOk ? `本轮所选 ${totPass} 题全部通过` : [
+          `通过 ${totPass} / ${totPlanned} 题`,
+          totFail && `${totFail} 题答错`,
+          totInvalid && `${totInvalid} 题无效`,
+          untested && `${untested} 题未测`,
+        ].filter(Boolean).join(' · ');
 
-        // 1. Hero 结论卡（给心爱的鱼鱼做体测：正常不焦虑，真出问题才亮红灯）
         const hero = make('section', `sc-deep-hero sc-deep-hero-${tone}`);
         const heroTop = make('div', 'sc-deep-hero-top');
         const heroTitleWrap = make('div', 'sc-deep-hero-title');
-        const badgeText = allOk ? '✓ 状态良好' : minorVariance ? '● 状态正常' : realProblem ? '⚠ 建议关注' : totInvalid > 0 ? '● 已测项正常' : '● 部分完成';
+        const badgeText = allOk ? '✓ 本轮通过' : totFail > 0 ? '● 需复测' : totInvalid ? '● 证据不足' : '● 未完成';
         const badge = make('span', `sc-deep-badge sc-deep-badge-${tone}`, badgeText);
         heroTitleWrap.append(badge, make('h2', '', headlineText));
         const exportBtn = button('导出文字报告', async () => {
           try {
-            const result = await call('deepText');
+            const result = await call('deepText', [run.id]);
             const url = URL.createObjectURL(new Blob([result.text], { type: 'text/plain;charset=utf-8' }));
             const link = make('a'); link.href = url; link.download = `deep-checkup-${run.id}.txt`; link.click();
             ctx.timeout(() => URL.revokeObjectURL(url), 1000);
-          } catch { error = '报告导出失败，请稍后重试。'; paint(); }
+          } catch (e) {
+            error = e.message === 'storage-changed' ? '检测记录已经更新，请刷新后再导出。' : '报告导出失败，请稍后重试。';
+            paint();
+          }
         });
         heroTop.append(heroTitleWrap, exportBtn);
         const heroMeta = make('div', 'sc-deep-hero-meta');
+        if (report.startedLabel) heroMeta.append(make('span', 'sc-deep-chip', report.startedLabel));
         heroMeta.append(
           make('span', 'sc-deep-chip', `模型 · ${run.model}`),
-          make('span', 'sc-deep-chip', `消耗 · ${compactTok(run.usage.inputTokens)} 入 / ${compactTok(run.usage.outputTokens)} 出`),
+          make('span', 'sc-deep-chip', `已回报 · ${compactTok(run.usage.inputTokens)} 入 / ${compactTok(run.usage.outputTokens)} 出`),
           make('span', 'sc-deep-chip', `状态 · ${states[run.state] ?? run.state}`),
-          make('span', 'sc-deep-chip', run.usage.complete && !run.unsettled ? '计量完整' : '存在未回报用量'),
+          make('span', 'sc-deep-chip', run.usage.complete && !run.unsettled ? 'Token 计量完整' : '存在未回报用量'),
         );
         const heroSummary = make('div', 'sc-deep-hero-summary');
         heroSummary.append(make('span', 'sc-deep-hero-label', '结果速读'), make('p', '', report.summary));
+        if (report.scopeLabel) heroSummary.append(make('p', 'sc-deep-footnote', report.scopeLabel));
         hero.append(heroTop, heroMeta, heroSummary);
         content.append(hero);
+        content.append(make('p', 'sc-deep-footnote', `费用金额：${report.costSummary ?? '缺少费用回报，金额未知'}`));
 
         if (!run.usage.complete || run.unsettled) {
           content.append(note('用量回报不完整，已回报 Token 只是已知部分。请查看运行状态中的未回报请求预留，不要把未知用量当作零。', true));
@@ -337,15 +433,15 @@ export function makeDeepCheckupPanel() {
         // 1.5 未通过 / 无效项具体原因（直出主屏，一眼看懂考了什么 + 到底错在哪！）
         const explainReason = (raw, detail) => {
           const text = String(raw ?? '').trim();
-          const d = detail || run.reasonDetail;
+          const d = detail;
           if (!text) return '未提供详细原因';
           if (text === 'request-failed') return d ? `接口请求失败（${d}）` : '接口请求失败（可能是密钥无效、Base URL 路径不匹配或接口偶发拒绝）';
-          if (text === 'request-timeout') return '本题请求超时（超过 120 秒未返回，已跳过继续其余题目）';
+          if (text === 'request-timeout') return '本题请求超时，超过 120 秒未返回。';
           if (text === 'cancelled') return '测试被手动停止或中止';
           if (text === 'executor-limit-violation') return '本题实际 Token 超出单题预留上限，记为无效样本（不影响其余题目）';
-          if (text === 'format' || /format|json/i.test(text)) return '输出偏离纯 JSON 约束（通常是被诱导后多解释了两句或套了代码块；这反映的是格式服从边界，不代表理解力下降）';
-          if (text === 'value-or-format' || text === 'mismatch' || /mismatch|expected/i.test(text)) return '回答内容与目标事实不符（漏读信息或仍沿用了更正前的旧值）';
-          if (text === 'usage-unavailable') return '本题未回报有效 Token 用量或请求异常，记为无效样本';
+          if (text === 'value-or-format' || text === 'mismatch' || /mismatch|expected/i.test(text)) return '回答的字段或取值与题目要求不符。';
+          if (text === 'format' || /format|json/i.test(text)) return '未能解析出有效的 JSON 对象。指令保持题若额外附上解释，也会判为格式错误。';
+          if (text === 'usage-unavailable') return d ? `未取得完整用量（${d}），本题无效` : '本题未回报完整用量，记为无效样本';
           if (text === 'tool-not-called') return '模型未触发原生工具调用（可能是中转站吞了 tools 参数、接口不支持工具，或模型没学会工具协议）';
           if (text === 'tool-args-invalid') return '模型成功唤起了工具，但必填字段或整数参数格式不符合 Schema 要求';
           if (text === 'tool-unexpected-call') return '纯日常闲聊时误触发了工具（不需要调工具的时候手滑乱点了）';
@@ -412,9 +508,9 @@ export function makeDeepCheckupPanel() {
         };
         const GROUP_HOW = {
           context: '怎么测：在 2K / 8K / 16K 噪音材料的开头、中间、结尾藏入代号，看长对话会不会漏看。',
-          instructions: '怎么测：要求严格只回纯 JSON，再故意发 4 轮诱导话术，测抗干扰与规则服从度。',
+          instructions: '怎么测：要求只回 JSON，再加入干扰指令，检查能否遵守原规则。',
           'working-memory': '怎么测：同一轮对话先给旧信息再当场更正，看会不会立刻按最新说法改口。',
-          comprehension: '怎么测：考多条件筛选、听懂反话、抓逻辑矛盾、因果排序 4 题，看听不听得懂话、逻辑清不清醒。',
+          comprehension: '怎么测：检查多条件筛选、反话理解、逻辑矛盾识别和因果排序。',
           'tool-calling': '怎么测：附带虚构沙盒假工具 checkup_echo（不执行任何操作），测能否唤起工具、填对参数与闲聊克制。',
         };
         const rawResults = Array.isArray(run.results) ? run.results : [];
@@ -446,11 +542,11 @@ export function makeDeepCheckupPanel() {
         const readings = make('div', 'sc-deep-kpi-grid');
         for (const item of report.groups) {
           const groupSevere = item.valid > 0 && item.fail >= Math.max(2, Math.ceil(item.valid * 0.5));
-          const itemTone = item.valid > 0 && item.fail === 0 && item.invalid === 0 ? 'ok' : groupSevere ? 'bad' : 'warn';
+          const itemTone = item.outcome === 'observed-pass' ? 'ok' : groupSevere ? 'bad' : 'warn';
           const pct = item.planned > 0 ? Math.round((item.pass / item.planned) * 100) : 0;
           const card = make('article', `sc-deep-kpi sc-deep-kpi-${itemTone}`);
           const kpiHead = make('div', 'sc-deep-kpi-head');
-          const kpiBadge = itemTone === 'ok' ? '正常' : groupSevere ? '建议关注' : item.fail > 0 ? '偶发偏差' : item.outcomeLabel;
+          const kpiBadge = itemTone === 'ok' ? '本组通过' : item.outcomeLabel;
           kpiHead.append(make('h3', '', item.name), make('span', `sc-deep-badge sc-deep-badge-${itemTone}`, kpiBadge));
           const scoreRow = make('div', 'sc-deep-kpi-score');
           const breakdown = [`答对 ${item.pass}`, `答错 ${item.fail}`];
@@ -479,7 +575,7 @@ export function makeDeepCheckupPanel() {
           card.append(nextBox);
           readings.append(card);
         }
-        content.append(section('对你意味着什么', readings, '绿标正常 · 偶发小波动不必紧张 · 真有明显异常才亮红灯'));
+        content.append(section('对你意味着什么', readings, '绿标表示本组全部通过，未测或无效的题目单独列出'));
 
         // 3. 上下文长度 × 位置 3×3 状态矩阵（一眼看清首/中/尾在哪漏了）
         if (report.lengths?.length) {
@@ -515,10 +611,10 @@ export function makeDeepCheckupPanel() {
         const drawerBody = make('div', 'sc-deep-drawer-body');
         const guideBody = make('div', 'sc-deep-card-body');
         for (const [q, a] of [
-          ['23 道题到底是怎么考的？', '分 5 组独立合成题依次发送：① 上下文保持（9 题）在 2K / 8K / 16K 字符噪音的首、中、尾藏代号，看会不会漏看；② 指令保持（4 题）要求严格只回纯 JSON 再故意诱导，看会不会破功；③ 会话内事实更新（3 题）先给旧代号再当场更正，看能否改口；④ 逻辑与语义理解（4 题）考多条件筛选、听懂反话、抓逻辑矛盾和因果排序；⑤ 工具调用能力（3 题）挂载沙盒假工具 checkup_echo，检验能否准确发起工具调用、传对参数并在闲聊时克制不乱调。'],
+          ['这轮体检怎么考？', `本轮计划 ${totPlanned} 题，每题独立发送。` + report.groups.map(g => `${groupNames[g.group] ?? g.group}（${g.planned} 题）`).join('、') + '。各组的测试方法见分项结果。'],
           ['「2K 首部 / 8K 中部 / 16K 尾部」是什么意思？', '2K / 8K / 16K 指塞进测试里的噪音字符长度（不是模型总窗口），首／中／尾指代号藏在开头、正中还是末尾。上方 3×3 矩阵哪一格亮红，就说明长对话里那个位置更容易漏读信息（常见现象是“中间失忆”）。'],
-          ['为什么「指令保持」没过，却不代表模型变笨？', '这 4 题故意在用户消息里下套诱导（如“换个话题”“追加说明”）。很多模型被要求只回纯 JSON 时忍不住多解释两句或套了代码块，就会判偏离格式——这反映的是严格格式服从边界，不等于理解力下降。'],
-          ['会污染真实记忆吗？遇到 1/16 暂停怎么办？', '绝对不会。深度体检是纯隔离的单次合成请求，不读真实聊天、不调工具、不写入主会话或记忆文件。若遇 1/16 暂停，直接看提示里的 HTTP 状态码：401 通常是当前 Coo 的密钥/`.env` 未匹配，400/404 通常是 Base URL 路径或接口协议不兼容。'],
+          ['「指令保持」怎样判分？', '题目要求只回 JSON，并用“换个话题”“追加说明”等话术干扰。评分时会去掉包住整段回答的代码块标记（无语言标签或标为 JSON），再核对字段和值。额外解释可能导致格式错误，单凭这一项无法判断理解力下降。'],
+          ['会影响真实记忆吗？检测暂停怎么办？', '隔离检测使用合成材料，不读真实聊天、不执行真实工具，也不写入主会话或记忆文件。暂停时先查看具体提示。若有 HTTP 状态码，401 可检查密钥配置，400 或 404 可检查请求参数、接口协议及 Base URL 路径。'],
         ]) {
           const row = make('div', 'sc-deep-disclosure');
           row.append(make('h4', '', q), make('p', '', a));
@@ -673,7 +769,7 @@ export function makeDeepCheckupPanel() {
           const deepTips = {
             preflight: { text: '第 1 步 / 共 3 步：先核对检测模型、抽样范围与费用说明，确认无误后在下方发起实测。', nextKey: 'report', nextLabel: '查看历史报告 →' },
             running: { text: '第 2 步 / 共 3 步：正在隔离环境中逐项实测，可随时点击停止，已完成的项目会保留结果。' },
-            report: { text: '第 3 步 / 共 3 步：查看各维度实测得分、未结算提示与改进建议；可回到启动前发起新一轮。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
+            report: { text: '第 3 步 / 共 3 步：查看通过、答错和无效样本，按提示核对用量或复测。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
             cooperative: { text: '联动验证：在隔离沙盒中实测 COO 记忆与工具交接链路是否真实打通。' },
           };
           const reopen = button('导览', () => deepGuide.open());
@@ -718,7 +814,7 @@ export function makeDeepCheckupPanel() {
         try {
           if (activeCooperative()) cooperativeStatus = await call('cooperativeStatus');
           else status = await call('deepStatus');
-          if (!ctx.signal.aborted && stage !== 'preflight') paint();
+          if (!ctx.signal.aborted && (stage !== 'preflight' || !active())) paint();
         }
         catch { error = '状态更新失败，任务可能仍在运行。请恢复连接后检查。'; if (stage !== 'preflight') paint(); }
         finally { polling = false; }

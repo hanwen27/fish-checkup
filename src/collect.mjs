@@ -18,6 +18,7 @@ import { sampleRecentActivity } from './recent-fish.mjs';
 import { finishFishTopics, observeFishTopics } from './fish-topics.mjs';
 import { readJsonFile } from './deployment.mjs';
 import { readBaseMemory } from './base-memory.mjs';
+import { duplicateUsage, isWorldRequest, usageMeters, usageResult } from './usage-metrics.mjs';
 
 /** 一次采集最多看多少条用量记录（够算 7 天，避免整读 63MB）。 */
 
@@ -85,7 +86,7 @@ function parseJsonLines(lines, { onBad } = {}) {
 }
 
 /** usage.jsonl → 近 sampleDays 天的用量样本。 */
-export function readUsage(dataDir, { sampleDays = 7, now = new Date() } = {}) {
+export function readUsage(dataDir, { sampleDays = 7, now = new Date(), timezone } = {}) {
   const path = join(dataDir, 'usage.jsonl');
   const since = now.getTime() - sampleDays * 86400000;
   if (!existsSync(path)) {
@@ -95,30 +96,33 @@ export function readUsage(dataDir, { sampleDays = 7, now = new Date() } = {}) {
   const { lines } = readTailLines(path, USAGE_MAX_LINES);
   const { rows, bad } = parseJsonLines(lines, { onBad: (n) => { skipped += n; } });
   const records = [];
+  const seen = new Set();
   for (const row of rows) {
     const attempt = row?.attempt ?? {};
     const tsRaw = row?.ts ?? attempt.startedAt;
     const ts = typeof tsRaw === 'string' ? Date.parse(tsRaw) : NaN;
     if (!Number.isFinite(ts)) { skipped += 1; continue; }
     if (ts < since || ts > now.getTime()) continue;
-    const meters = attempt.meters ?? {};
+    if (duplicateUsage(row, seen)) continue;
+    const meters = usageMeters(row);
     records.push({
       ts,
       model: attempt.origin?.model ?? row?.model ?? '',
       sessionId: row?.sessionId ?? row?.run ?? '',
+      ...(isWorldRequest(row) ? { worldRequest: true } : {}),
       role: row?.role ?? '',
-      outcome: attempt.outcome ?? '',
-      status: numbered(attempt.status),
+      ...usageResult(row),
       elapsedMs: numbered(attempt.elapsedMs),
-      input: numbered(meters.input) ?? numbered(row?.promptTokens),
-      output: numbered(meters.output) ?? numbered(row?.completionTokens),
-      cachedInput: Object.hasOwn(meters, 'cachedInput') ? numbered(meters.cachedInput) : numbered(row?.cacheHitTokens),
+      input: meters.input,
+      output: meters.output,
+      cachedInput: meters.cached,
+      estimated: meters.estimated,
       prefixHash: typeof row?.prefixHash === 'string' ? row.prefixHash : '',
       run: typeof row?.run === 'string' ? row.run : '',
-      purpose: attempt.purpose ?? '',
+      purpose: attempt.purpose ?? row.purpose ?? '',
     });
   }
-  return { ok: true, path, reason: null, records, skippedLines: skipped };
+  return { ok: true, path, reason: null, records, skippedLines: skipped, timezone };
 }
 
 function numbered(v) {
@@ -278,7 +282,7 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
         acc.total += 1;
         if (e?.invalid === true) acc.invalid += 1;
         const at = Date.parse(e?.t ?? e?.at ?? '');
-        if (Number.isFinite(at) && at >= since) {
+        if (Number.isFinite(at) && at >= since && at <= now.getTime()) {
           acc.recent += 1;
           if (at <= now.getTime() && e?.invalid !== true) {
             acc.profileCount += 1;
@@ -350,7 +354,7 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
   const retrStat = stat('retrieve.jsonl');
   if (retrStat) {
     out.sizes.retrieve = retrStat.size;
-    const acc = { total: 0, hit: 0, injected: 0, msSum: 0, msCount: 0, queryLenSum: 0, pushes: 0 };
+    const acc = { total: 0, hit: 0, hitSamples: 0, injected: 0, injectedSamples: 0, msSum: 0, msCount: 0, queryLenSum: 0, pushes: 0 };
     const triggers = Object.fromEntries(['tool', 'privateAuto', 'groupAuto'].map((name) => [name, { total: 0, hits: 0, injected: 0, hitRate: null }]));
     try {
       const { rows } = parseJsonLines(readTailLines(join(dir, 'retrieve.jsonl'), MEMORY_MAX_LINES).lines);
@@ -358,12 +362,21 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
         const at = Date.parse(r?.at ?? '');
         if (!Number.isFinite(at) || at < since || at > now.getTime()) continue;
         const trigger = r?.trigger === 'tool' ? triggers.tool
-          : typeof r?.chat === 'string' && r.chat.startsWith('group:') ? triggers.groupAuto : triggers.privateAuto;
+          : typeof r?.chat === 'string' && r.chat.startsWith('group:') ? triggers.groupAuto
+          : typeof r?.chat === 'string' && r.chat.startsWith('private:') ? triggers.privateAuto
+          : (triggers.unknown ??= { total: 0, hits: 0, injected: 0, hitRate: null });
         trigger.total += 1;
-        if (Array.isArray(r?.hits) && r.hits.length > 0) trigger.hits += 1;
+        if (Array.isArray(r?.hits)) {
+          acc.hitSamples++;
+          trigger.hitSamples = (trigger.hitSamples ?? 0) + 1;
+          if (r.hits.length) { trigger.hits++; acc.hit++; }
+        }
+        if (typeof r?.injected === 'boolean') {
+          acc.injectedSamples++;
+          trigger.injectedSamples = (trigger.injectedSamples ?? 0) + 1;
+        }
         if (r?.injected === true) trigger.injected += 1;
         acc.total += 1;
-        if (Array.isArray(r?.hits) && r.hits.length > 0) acc.hit += 1;
         if (r?.injected === true) acc.injected += 1;
         if (r?.pushed === true) acc.pushes += 1;
         if (typeof r?.ms === 'number') { acc.msSum += r.ms; acc.msCount += 1; }
@@ -372,14 +385,20 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
     } catch (err) {
       out.problems.push(`retrieve: ${err?.message ?? err}`);
     }
-    for (const trigger of Object.values(triggers)) trigger.hitRate = trigger.total > 0 ? trigger.hits / trigger.total : null;
+    for (const trigger of Object.values(triggers)) {
+      trigger.hitSamples ??= 0;
+      trigger.injectedSamples ??= 0;
+      trigger.hitRate = trigger.hitSamples > 0 ? trigger.hits / trigger.hitSamples : null;
+      trigger.injectedRate = trigger.injectedSamples > 0 ? trigger.injected / trigger.injectedSamples : null;
+    }
     out.retrieve = {
       total: acc.total,
-      hitRate: acc.total > 0 ? acc.hit / acc.total : null,
-      injectedRate: acc.total > 0 ? acc.injected / acc.total : null,
+      hitSamples: acc.hitSamples, injectedSamples: acc.injectedSamples,
+      hitRate: acc.hitSamples > 0 ? acc.hit / acc.hitSamples : null,
+      injectedRate: acc.injectedSamples > 0 ? acc.injected / acc.injectedSamples : null,
       avgMs: acc.msCount > 0 ? acc.msSum / acc.msCount : null,
       avgQueryLen: acc.total > 0 ? acc.queryLenSum / acc.total : null,
-      triggers,
+      triggers: triggers.unknown?.total === acc.total ? null : triggers,
     };
   }
 
@@ -400,10 +419,7 @@ export function readMemory(memoryDir, { sampleDays = 7, now = new Date(), timezo
       out.problems.push(`emotions: ${err?.message ?? err}`);
     }
     series.sort((a, b) => a.at - b.at);
-    out.emotions = {
-      ...summarizeSeries(series),
-      profileDays: new Set(series.map(({ at }) => clock(new Date(at)).day)).size,
-    };
+    out.emotions = summarizeSeries(series, clock);
   }
 
   // ---- decisions ----
@@ -499,15 +515,22 @@ function entryValence(entry) {
   return Number.isFinite(entry?.valence) ? entry.valence : null;
 }
 
-function summarizeSeries(series) {
-  if (series.length === 0) return { count: 0, meanValence: null, meanArousal: null, valenceSd: null, arousalSd: null, trend: null };
+function summarizeSeries(series, clock) {
+  if (series.length === 0) return { count: 0, profileDays: 0, meanValence: null, meanArousal: null, valenceSd: null, arousalSd: null, trend: null };
   const vals = series.map((s) => s.valence);
   const aros = series.map((s) => s.arousal);
   const meanV = mean(vals);
   const meanA = mean(aros);
-  const half = Math.floor(series.length / 2);
-  const early = series.slice(0, half).map((s) => s.valence);
-  const late = series.slice(series.length - half).map((s) => s.valence);
+  const days = new Map();
+  for (const s of series) {
+    const { day } = clock(new Date(s.at));
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push(s.valence);
+  }
+  const dailyPoints = [...days.values()].map(values => Number(mean(values).toFixed(2)));
+  const half = Math.floor(dailyPoints.length / 2);
+  const early = dailyPoints.slice(0, half);
+  const late = dailyPoints.slice(dailyPoints.length - half);
   return {
     count: series.length,
     meanValence: meanV,
@@ -515,6 +538,8 @@ function summarizeSeries(series) {
     valenceSd: sd(vals, meanV),
     arousalSd: sd(aros, meanA),
     trend: half > 0 ? mean(late) - mean(early) : null,
+    profileDays: dailyPoints.length,
+    dailyPoints,
   };
 }
 
@@ -585,7 +610,7 @@ export function collectAll({ botDir, dataDir, memoryDir, sampleDays = 7, now = n
   const problems = [];
   let usage;
   try {
-    usage = readUsage(dataDir, { sampleDays, now });
+    usage = readUsage(dataDir, { sampleDays, now, timezone });
   } catch (err) {
     usage = { ok: false, path: join(dataDir, 'usage.jsonl'), reason: `unreadable: ${err?.message ?? err}`, records: [], skippedLines: 0 };
   }
@@ -623,7 +648,9 @@ export function collectAll({ botDir, dataDir, memoryDir, sampleDays = 7, now = n
 
   let activity = null;
   try {
-    activity = readRecentActivity(dataDir, now.getTime() - Math.max(sampleDays, 14) * 86400000, now.getTime());
+    const activityDays = Math.max(sampleDays, 14);
+    activity = readRecentActivity(dataDir, now.getTime() - activityDays * 86400000, now.getTime());
+    if (activity) activity.sampleDays = activityDays;
   } catch (err) {
     problems.push(`toolcalls.jsonl: ${err?.message ?? err}`);
   }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DeepCheckup, deepReport, deepReportText } from '../src/deep-checkup.mjs';
@@ -150,10 +151,12 @@ test('report explains observed failures and incomplete evidence without diagnosi
   assert.match(report.groups[0].explanation, /不能断定上下文设置太短/);
   assert.match(report.groups[0].nextStep, /相同模型和配置/);
   assert.match(report.groups[2].explanation, /不能说明记忆插件/);
+  assert.equal(engine.run.usage.costKnown, true);
   const text = deepReportText(engine.run);
   assert.match(text, /结果速读|对你意味着什么/);
   assert.match(text, /证据强度/);
-  assert.doesNotMatch(text, /¥|费用|costCny|maxCostCny|置信度 limited/);
+  assert.match(text, /费用金额：服务端回报 ¥/);
+  assert.doesNotMatch(text, /costCny|maxCostCny|置信度 limited/);
 
   engine.run.results = engine.run.results.filter((item) => item.group === 'context' && item.outcome === 'pass');
   engine.run.state = 'stopped';
@@ -176,7 +179,9 @@ test('text report separates unknown Token usage from reservation without leaking
   assert.match(text, /有未回报用量，不能当作零消耗/);
   assert.match(text, /输入 456 \/ 输出 128 Token/);
   assert.match(text, /预留不是实耗/);
-  assert.doesNotMatch(text, /¥|费用|costCny|maxCostCny/);
+  assert.match(text, /费用金额：用量回报不完整，整轮费用未知/);
+  assert.doesNotMatch(text, /¥|US\$/);
+  assert.doesNotMatch(text, /costCny|maxCostCny/);
 });
 
 test('stop retains the in-flight reservation, accounts it, and never issues a second request', async () => {
@@ -222,11 +227,11 @@ test('a single failed billable attempt does not abort remaining cases, while 3 c
   assert.equal(streak.run.results[0].outcome, 'invalid');
 });
 
-test('unknown usage is not zero and 3 consecutive unknown-usage failures pause the run', async () => {
+test('unknown usage is not zero and the first unmetered request pauses the run', async () => {
   let calls = 0;
   const { engine } = fixture({ execute: async () => { calls += 1; throw Error('secret-token-in-provider-error'); } });
   launch(engine); await engine.task;
-  assert.equal(calls, 3);
+  assert.equal(calls, 1);
   assert.equal(engine.run.reason, 'usage-unavailable');
   assert.equal(engine.run.usage.complete, false);
   assert.ok(engine.run.unsettled.maxCostCny > 0);
@@ -278,7 +283,7 @@ test('journal failure prevents any model request', () => {
   assert.equal(engine.run.state, 'failed');
 });
 
-test('restart marks an active run interrupted and never silently resumes', async (t) => {
+test('legacy ownerless activity stays untouched until the old host is confirmed stopped', async (t) => {
   const stateDir = mkdtempSync(join(tmpdir(), 'coo-deep-test-'));
   t.after(() => { assert.ok(resolve(stateDir).startsWith(resolve(tmpdir()))); rmSync(stateDir, { recursive: true, force: true }); });
   const { engine } = fixture();
@@ -287,6 +292,13 @@ test('restart marks an active run interrupted and never silently resumes', async
   record.state = 'running'; record.unsettled = { inputTokens: 999, outputTokens: 128, maxCostCny: .01 };
   writeFileSync(join(stateDir, 'deep-checkup.json'), JSON.stringify(record));
   const restored = new DeepCheckup({ stateDir });
+  const { legacyVersion } = restored.status();
+  assert.ok(legacyVersion);
+  assert.equal(restored.run.state, 'running');
+  assert.equal(readFileSync(join(stateDir, 'deep-checkup.json'), 'utf8'), JSON.stringify(record));
+  const ack = { runId: record.id, acknowledged: true };
+  assert.equal(restored.reviewUsage(ack).ok, false);
+  assert.equal(restored.reviewUsage({ ...ack, legacyStoppedVersion: legacyVersion }).ok, true);
   assert.equal(restored.run.state, 'interrupted');
   assert.equal(restored.run.usage.complete, false);
   assert.ok(restored.run.unsettled);
@@ -326,7 +338,118 @@ test('deepMemoryScope excludes self-checkup itself and deepReportText avoids dup
   assert.equal(matches.length, 1);
 });
 
-test('unsettled usage on an earlier case survives subsequent metered calls and blocks next preflight', async () => {
+test('missing provider cost stays explicitly unknown while token accounting remains valid', async () => {
+  const { engine } = fixture({ execute: async ({ testCase }) => ({ ...successfulResponse(testCase), costCny: null }) });
+  launch(engine, { groups: ['instructions'] });
+  await engine.task;
+  assert.equal(engine.run.state, 'completed');
+  assert.equal(engine.run.usage.complete, true);
+  assert.equal(engine.run.usage.costKnown, false);
+  assert.equal(engine.run.usage.costCny, 0);
+  assert.equal(engine.run.usage.allowanceUsdKnown, false);
+  const text = deepReportText(engine.run);
+  assert.match(text, /Token 计量状态：已回报/);
+  assert.match(text, /费用金额：接口未回报完整金额，实际消费未知/);
+  assert.doesNotMatch(text, /¥|US\$/);
+});
+
+test('reported USD charges and list price remain separate with no guessed exchange rate', async () => {
+  const { engine } = fixture({ execute: async ({ testCase }) => ({
+    ...successfulResponse(testCase), costCny: null, costUsd: 0, listCostUsd: 0.0047, allowanceUsd: 0.0008, billingSource: 'go',
+  }) });
+  launch(engine, { groups: ['instructions'] });
+  await engine.task;
+  assert.equal(engine.run.usage.costKnown, false);
+  assert.equal(engine.run.usage.costUsdKnown, true);
+  assert.equal(engine.run.usage.costUsd, 0);
+  assert.equal(engine.run.usage.listCostUsdKnown, true);
+  assert.equal(engine.run.usage.listCostUsd, 0.0188);
+  assert.equal(engine.run.usage.allowanceUsdKnown, true);
+  assert.equal(engine.run.usage.allowanceUsd, 0.0032);
+  assert.deepEqual(engine.run.usage.billingSources, ['go']);
+  const text = deepReportText(engine.run);
+  assert.match(text, /服务端回报实际费用 US\$0，目录价 US\$0\.0188，服务端标记来源 go，套餐额度消耗 US\$0\.0032/);
+  assert.doesNotMatch(text, /¥0|转换成人民币/);
+});
+
+test('history timestamps handle invalid zones and unavailable times without inventing a date', async () => {
+  const { engine } = fixture();
+  launch(engine, { groups: ['instructions'] });
+  await engine.task;
+  const run = { ...engine.run, startedAt: Date.parse('2026-12-04T22:25:07Z') };
+  assert.match(deepReportText(run, null, 'Bad/Zone'), /2026-12-04 22:25:07 GMT/);
+  for (const startedAt of [null, NaN, Infinity, 1e20]) {
+    const label = deepReport({ ...run, startedAt }).startedLabel;
+    assert.equal(label, '检测开始时间未知');
+  }
+});
+
+test('a pending attempt cannot claim zero charges or a settled allowance', async () => {
+  let reply;
+  const { engine } = fixture({ execute: () => new Promise(resolve => { reply = resolve; }) });
+  launch(engine, { groups: ['instructions'] });
+  const { run, report } = engine.status();
+  assert.equal(run.requests, 1);
+  assert.equal(run.usage.allowanceUsdKnown, false);
+  assert.match(report.costSummary, /等待服务端回报/);
+  assert.doesNotMatch(deepReportText(run), /¥|US\$/);
+  engine.stop();
+  reply({ ok: false, inputTokens: 1, outputTokens: 0, costCny: null, allowanceUsd: 0, billingSource: 'go' });
+  await engine.task;
+  assert.match(engine.status().report.costSummary, /实际费用未知，服务端标记来源 go，套餐额度消耗 US\$0/);
+});
+
+test('a missing allowance never becomes a known total after later receipts, even after reload', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-deep-amounts-'));
+  t.after(() => { assert.ok(resolve(stateDir).startsWith(resolve(tmpdir()))); rmSync(stateDir, { recursive: true, force: true }); });
+  let n = 0;
+  const { executor } = fixture({ execute: async ({ testCase }) => ({
+    ...successfulResponse(testCase), costCny: null, costUsd: 0, billingSource: 'go',
+    allowanceUsd: ++n === 2 ? null : 0.125, listCostUsd: 0.25,
+  }) });
+  const engine = new DeepCheckup({ executor, stateDir });
+  launch(engine, { groups: ['instructions'] });
+  await engine.task;
+  const restored = new DeepCheckup({ executor, stateDir });
+  assert.deepEqual(restored.run.usage, engine.run.usage);
+  assert.equal(restored.run.usage.allowanceUsd, 0.375);
+  assert.equal(restored.run.usage.allowanceUsdKnown, false);
+  assert.match(restored.status().report.costSummary, /实际费用 US\$0，目录价 US\$1，服务端标记来源 go，套餐额度消耗未知/);
+  assert.doesNotMatch(deepReportText(restored.run), /US\$0\.375/);
+  const path = join(stateDir, 'deep-checkup.json');
+  const record = structuredClone(restored.run);
+  for (const patch of [{ allowanceUsd: -1 }, { allowanceUsdKnown: 'true' }, { allowanceUsd: undefined, allowanceUsdKnown: true },
+    { costUsd: undefined }, { listCostUsd: undefined }, { billingSources: ['go', 'other'] }, { estimatedCost: true }]) {
+    writeFileSync(path, JSON.stringify({ ...record, usage: { ...record.usage, ...patch } }));
+    assert.equal(new DeepCheckup({ executor, stateDir }).loadError, true);
+  }
+  record.usage = { inputTokens: 400, outputTokens: 40, costCny: 0, complete: true };
+  writeFileSync(path, JSON.stringify(record));
+  const legacy = new DeepCheckup({ executor, stateDir });
+  assert.equal(legacy.loadError, false);
+  assert.match(legacy.status().report.costSummary, /实际消费未知/);
+  assert.doesNotMatch(deepReportText(legacy.run), /¥0|US\$0/);
+});
+
+test('provider estimates and allowance-only receipts never imply a cash charge', async () => {
+  for (const [receipt, expected] of [
+    [{ allowanceUsd: 0.01, billingSource: 'go-plus' }, /实际费用未知，服务端标记来源 go-plus，套餐额度消耗 US\$0\.04/],
+    [{ listCostUsd: 0.1, billingSource: 'byok', estimatedCost: true, costUsd: 0.1 }, /含服务端估算，实际费用未知，目录价 US\$0\.4，服务端标记来源 byok/],
+    [{ listCostUsd: 0.2, allowanceUsd: 0.1 }, /实际费用未知，目录价 US\$0\.8，套餐额度消耗 US\$0\.4/],
+    [{ billingSource: 'go' }, /实际费用未知，服务端标记来源 go，套餐额度消耗未知/],
+  ]) {
+    const { engine } = fixture({ execute: async ({ testCase }) => ({ ...successfulResponse(testCase), costCny: null, ...receipt }) });
+    launch(engine, { groups: ['instructions'] });
+    await engine.task;
+    assert.equal(engine.run.usage.complete, true);
+    assert.equal(engine.run.usage.costUsdKnown, false);
+    assert.match(engine.status().report.costSummary, expected);
+    assert.match(deepReportText(engine.run), expected);
+    assert.doesNotMatch(deepReportText(engine.run), /实际费用 US\$|¥|仅回报目录价/);
+  }
+});
+
+test('an unmetered case keeps the reservation and blocks further cases and preflight', async () => {
   let step = 0;
   const { engine } = fixture({
     async execute() {
@@ -338,8 +461,333 @@ test('unsettled usage on an earlier case survives subsequent metered calls and b
   launch(engine, { groups: ['working-memory'] });
   await engine.task;
   assert.equal(engine.run.usage.complete, false);
+  assert.equal(engine.run.usage.costKnown, false);
   assert.ok(engine.run.unsettled);
+  assert.equal(step, 1);
   const nextPreflight = engine.preflight({ groups: ['working-memory'] });
   assert.equal(nextPreflight.ready, false);
   assert.ok(nextPreflight.blockers.includes('previous-usage-unsettled'));
+});
+
+test('usage review is run-specific, persists across restart and never bills, resumes or forgets an unknown', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-review-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  let calls = 0;
+  const { executor } = fixture({ execute: async ({ testCase }) => {
+    calls++;
+    return calls === 2 ? { ok: false, detail: 'HTTP 503', httpStatus: 503 }
+      : { ...successfulResponse(testCase), costCny: null, costUsd: 0, allowanceUsd: 0.001, billingSource: 'go' };
+  } });
+  const engine = new DeepCheckup({ executor, stateDir });
+  const old = engine.preflight({ groups: ['working-memory'] }).plan;
+  const oldConsent = { accepted: true, planId: old.id, disclosureHash: old.disclosureHash };
+  const { runId } = engine.start(oldConsent);
+  const ack = { runId, acknowledged: true };
+  assert.equal(engine.reviewUsage(ack).ok, false);
+  await engine.task;
+  assert.equal(calls, 2);
+  const pending = structuredClone(engine.run.unsettled);
+  assert.ok(pending.inputTokens > 0);
+  assert.equal(engine.reviewUsage({ runId }).ok, false);
+  assert.equal(engine.reviewUsage({ ...ack, runId: 'stale' }).ok, false);
+  assert.equal(engine.preflight().ready, false);
+  const stale = new DeepCheckup({ executor, stateDir });
+  assert.equal(engine.reviewUsage(ack).ok, true);
+  assert.equal(engine.reviewUsage(ack).ok, false);
+  assert.ok(engine.run.reviewedAt);
+  assert.equal(engine.run.usage.complete, false);
+  assert.deepEqual(engine.run.unsettled, pending);
+  assert.match(deepReportText(engine.run), /已确认.*未知/);
+  const restored = new DeepCheckup({ executor, stateDir });
+  assert.equal(restored.preflight().ready, true);
+  assert.equal(restored.start(oldConsent).ok, false);
+  assert.equal(calls, 2);
+  assert.equal(launch(restored, { groups: ['instructions'] }).ok, true);
+  await restored.task;
+  const receipt = JSON.parse(readFileSync(join(stateDir, 'usage-reviews', runId + '.json'), 'utf8'));
+  const { inputTokens, outputTokens, maxCostCny } = pending;
+  assert.deepEqual(receipt.unsettled, { inputTokens, outputTokens, maxCostCny });
+  assert.equal(receipt.usage.inputTokens, 100);
+  assert.equal(receipt.usage.allowanceUsd, 0.001);
+  assert.equal(receipt.usage.allowanceUsdKnown, false);
+  assert.deepEqual(receipt.usage.billingSources, ['go']);
+  assert.equal(receipt.usage.costUsdKnown, false);
+  assert.equal(receipt.usage.complete, false);
+  assert.ok(receipt.reviewedAt);
+  assert.equal(receipt.results, undefined);
+  assert.equal(stale.reviewUsage(ack).ok, false);
+  assert.equal(new DeepCheckup({ executor, stateDir }).run.id, restored.run.id);
+});
+
+test('failed acknowledgement storage leaves a retryable lock and no usable plan', async () => {
+  const { engine } = fixture({ execute: async () => ({ ok: false }) });
+  launch(engine); await engine.task;
+  const ack = { runId: engine.run.id, acknowledged: true };
+  const save = engine.save;
+  engine.save = () => { throw Error('disk full'); };
+  assert.equal(engine.reviewUsage(ack).error, 'storage-unavailable');
+  assert.equal(engine.run.reviewedAt, undefined);
+  assert.equal(engine.preflight().ready, false);
+  assert.ok(engine.run.unsettled);
+  engine.save = save;
+  assert.equal(engine.reviewUsage(ack).ok, true);
+  assert.equal(engine.preflight().ready, true);
+});
+
+test('a stale plan cannot overwrite another instance’s pending journal', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-stale-plan-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const { executor, count } = fixture();
+  const old = new DeepCheckup({ executor, stateDir });
+  const { plan } = old.preflight();
+  const current = new DeepCheckup({ executor: { ...executor, execute: async () => ({ ok: false }) }, stateDir });
+  launch(current); await current.task;
+  const before = readFileSync(join(stateDir, 'deep-checkup.json'), 'utf8');
+  assert.equal(old.start({ accepted: true, planId: plan.id, disclosureHash: plan.disclosureHash }).ok, false);
+  assert.equal(count(), 0);
+  assert.equal(old.preflight().ready, false);
+  assert.equal(readFileSync(join(stateDir, 'deep-checkup.json'), 'utf8'), before);
+});
+
+test('legacy recovery requires review of the exact pending snapshot before a fresh preflight', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-interrupt-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const { engine, executor, count } = fixture();
+  launch(engine, { groups: ['working-memory'] });
+  await engine.task;
+  const sent = count();
+  const saved = { ...engine.run, state: 'running', current: 'test', endedAt: null,
+    unsettled: { inputTokens: 500, outputTokens: 512, maxCostCny: 0 } };
+  writeFileSync(join(stateDir, 'deep-checkup.json'), JSON.stringify(saved));
+  const restarted = new DeepCheckup({ executor, stateDir });
+  assert.equal(restarted.run.state, 'running');
+  assert.deepEqual(restarted.preflight().blockers, ['legacy-owner-unknown']);
+  const ack = { runId: saved.id, acknowledged: true, legacyStoppedVersion: restarted.status().legacyVersion };
+  saved.usage.outputTokens++;
+  writeFileSync(join(stateDir, 'deep-checkup.json'), JSON.stringify(saved));
+  assert.equal(restarted.reviewUsage(ack).ok, false);
+  const current = restarted.status();
+  assert.equal(restarted.reviewUsage(ack).ok, false);
+  assert.equal(restarted.reviewUsage({ ...ack, legacyStoppedVersion: current.legacyVersion }).ok, true);
+  assert.equal(restarted.run.state, 'interrupted');
+  assert.equal(restarted.run.usage.complete, false);
+  assert.equal(restarted.preflight().ready, true);
+  assert.equal(count(), sent);
+});
+
+test('a missing or altered receipt reinstates the lock even for a previously prepared plan', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-lost-receipt-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const { executor } = fixture({ execute: async () => ({ ok: false }) });
+  const current = new DeepCheckup({ executor, stateDir });
+  const { runId } = launch(current);
+  await current.task;
+  assert.ok(current.reviewUsage({ acknowledged: true, runId }).ok);
+  const { plan } = current.preflight();
+  writeFileSync(join(stateDir, 'usage-reviews', runId + '.json'), '{}');
+  assert.equal(current.start({ accepted: true, planId: plan.id, disclosureHash: plan.disclosureHash }).ok, false);
+  assert.equal(new DeepCheckup({ executor, stateDir }).preflight().ready, false);
+});
+
+function journalFixture(t, overrides) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'coo-deep-journal-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const { executor, count } = fixture(overrides);
+  const open = () => new DeepCheckup({ executor, stateDir });
+  const path = join(stateDir, 'deep-checkup.json');
+  return { open, count, path, read: () => JSON.parse(readFileSync(path, 'utf8')),
+    write: value => writeFileSync(path, JSON.stringify(value)) };
+}
+
+test('missing or contradictory metering evidence cannot be reviewed or replaced by a new run', async t => {
+  const { open, read, write } = journalFixture(t, { execute: async () => ({ ok: false, httpStatus: 429 }) });
+  const engine = open();
+  launch(engine); await engine.task;
+  const paused = read();
+  for (const mutate of [
+    r => { delete r.unsettled; },
+    r => { r.unsettled = null; r.usage.complete = true; },
+    r => { r.unsettled.inputTokens = 0; },
+    r => { r.unsettled.outputTokens = 0; },
+    r => { r.requests = 0; r.results = []; },
+    r => { r.requests = 3; },
+    r => { r.usage.complete = true; },
+    r => { r.results = []; r.unsettled = null; r.state = 'running'; r.usage.complete = true; },
+    r => { r.results[0].reason = 'request-failed'; r.unsettled = null; },
+  ]) {
+    const record = structuredClone(paused);
+    mutate(record); write(record);
+    const observer = open();
+    assert.equal(observer.status().loadError, true);
+    assert.deepEqual(observer.preflight().blockers, ['storage-invalid']);
+    assert.equal(observer.reviewUsage({ acknowledged: true, runId: paused.id }).ok, false);
+    assert.deepEqual(read(), record);
+  }
+});
+
+test('legacy interruption between paid calls is distinct from an unreported attempt', async t => {
+  const { open, read, write } = journalFixture(t);
+  const engine = open();
+  launch(engine, { groups: ['working-memory'] }); await engine.task;
+  const old = { ...read(), state: 'interrupted', reason: 'process-restarted' };
+  old.usage.complete = false;
+  write(old);
+  assert.equal(open().preflight().ready, true);
+  old.requests++;
+  write(old);
+  assert.equal(open().status().loadError, true);
+});
+
+test('an ownerless legacy record between requests still needs a stopped-host confirmation but no usage receipt', async t => {
+  const { open, read, write, count } = journalFixture(t);
+  const old = open();
+  launch(old, { groups: ['working-memory'] }); await old.task;
+  const record = { ...read(), state: 'running', endedAt: null, current: null };
+  record.results.pop();
+  record.requests--;
+  write(record);
+  const before = count();
+  const engine = open();
+  assert.deepEqual(engine.preflight().blockers, ['legacy-owner-unknown']);
+  const ack = { runId: record.id, acknowledged: true };
+  assert.equal(engine.reviewUsage(ack).ok, false);
+  assert.deepEqual(read(), record);
+  assert.equal(engine.reviewUsage({ ...ack, legacyStoppedVersion: engine.status().legacyVersion }).ok, true);
+  assert.equal(read().state, 'interrupted');
+  assert.equal(read().usage.complete, true);
+  assert.equal(read().reviewedAt, undefined);
+  assert.equal(engine.preflight().ready, true);
+  assert.equal(count(), before);
+});
+
+test('executor details and legacy journal details never expose free text to disk, status or export', async t => {
+  const unsafe = 'HTTP 429: user@example.invalid API_KEY=FAKE';
+  const { open, read, write } = journalFixture(t, { execute: async () => ({ ok: false, httpStatus: 429, detail: unsafe }) });
+  const engine = open();
+  launch(engine); await engine.task;
+  const saved = read();
+  assert.equal(saved.reasonDetail, 'HTTP 429');
+  assert.doesNotMatch(JSON.stringify(saved), /example\.invalid|FAKE/);
+  saved.reasonDetail = unsafe;
+  saved.results[0].detail = unsafe;
+  write(saved);
+  const restored = open();
+  assert.doesNotMatch(JSON.stringify(restored.status()), /example\.invalid|FAKE/);
+  assert.doesNotMatch(deepReportText(saved), /example\.invalid|FAKE/);
+  const inventory = { status: 'ready', rows: [{ id: 'memory', label: 'test@example.invalid', version: 'API_KEY=FAKE' }] };
+  assert.doesNotMatch(deepReportText(saved, inventory), /example\.invalid|FAKE/);
+  assert.equal(restored.reviewUsage({ runId: saved.id, acknowledged: true }).ok, true);
+  assert.doesNotMatch(JSON.stringify(read()), /example\.invalid|FAKE/);
+});
+
+test('a returning request cannot replace a newer pending journal or issue a second request', async t => {
+  const gate = Promise.withResolvers();
+  let attempts = 0;
+  const { open, read, write } = journalFixture(t, { execute: async ({ testCase }) => {
+    attempts++;
+    await gate.promise;
+    return successfulResponse(testCase);
+  } });
+  const owner = open();
+  launch(owner);
+  assert.equal(owner.status().canStop, true);
+  const replacement = { ...read(), id: '12345678-1234-1234-1234-123456789012',
+    state: 'paused', reason: 'provider-rate-limit', current: null };
+  delete replacement.ownerPid;
+  replacement.usage.complete = false;
+  replacement.results = [{ id: owner.run.current, group: owner.run.groups[0], outcome: 'invalid', reason: 'usage-unavailable' }];
+  write(replacement);
+  gate.resolve();
+  await owner.task;
+  assert.equal(attempts, 1);
+  assert.deepEqual(read(), replacement);
+  assert.equal(owner.status().run.id, replacement.id);
+  assert.equal(owner.status().canStop, false);
+  assert.deepEqual(owner.preflight().blockers, ['previous-usage-unsettled']);
+});
+
+test('a prepared plan cannot be rebound to a changed journal even after refreshing status', async t => {
+  const { open, read, write, count } = journalFixture(t);
+  const engine = open();
+  launch(engine, { groups: ['instructions'] }); await engine.task;
+  const previous = count();
+  const { plan } = engine.preflight();
+  const record = read();
+  record.usage.outputTokens++;
+  write(record);
+  engine.status();
+  assert.equal(engine.start({ planId: plan.id, disclosureHash: plan.disclosureHash, accepted: true }).ok, false);
+  assert.equal(count(), previous);
+  assert.deepEqual(read(), record);
+});
+
+test('a transient final write failure retries only the owner’s journal, never a model request', async t => {
+  let attempts = 0;
+  const { open, path, read } = journalFixture(t, { execute: async () => {
+    attempts++;
+    writeFileSync(path + '.tmp', 'busy', { flag: 'wx' });
+    return { ok: false, httpStatus: 429 };
+  } });
+  const owner = open();
+  const { runId } = launch(owner);
+  await owner.task;
+  assert.equal(read().state, 'running');
+  const observer = open();
+  assert.equal(observer.status().run.state, 'running');
+  assert.equal(owner.status().storageError, true);
+  assert.deepEqual(owner.preflight().blockers, ['storage-unavailable']);
+  assert.equal(owner.reviewUsage({ runId, acknowledged: true }).ok, false);
+  assert.equal(readFileSync(path + '.tmp', 'utf8'), 'busy');
+  unlinkSync(path + '.tmp');
+  assert.equal(owner.status().storageError, false);
+  assert.equal(observer.status().run.state, 'paused');
+  assert.deepEqual(owner.preflight().blockers, ['previous-usage-unsettled']);
+  assert.equal(owner.reviewUsage({ runId, acknowledged: true }).ok, true);
+  assert.equal(owner.preflight().ready, true);
+  assert.equal(attempts, 1);
+});
+
+test('duplicate answers and foreign cases cannot stand in for a completed suite', async t => {
+  const { open, read, write } = journalFixture(t);
+  const owner = open();
+  launch(owner, { groups: ['instructions'] }); await owner.task;
+  const original = read();
+  for (const edit of [
+    r => { r.results.fill(r.results[0]); },
+    r => { r.results[0].id = 'instructions-4'; },
+    r => { r.results[0].group = 'context'; },
+    r => { r.results[0].id = 'working-memory-0'; },
+    r => { r.groups.push('instructions'); },
+    r => { r.results.pop(); r.requests--; r.plannedByGroup.instructions--; r.totals.requests--; },
+  ]) {
+    const broken = structuredClone(original);
+    edit(broken); write(broken);
+    assert.equal(open().status().loadError, true);
+    assert.deepEqual(open().preflight().blockers, ['storage-invalid']);
+    assert.deepEqual(read(), broken);
+  }
+});
+
+test('old legacy tmp survives recovery, and the new lock cannot be reclaimed from a live writer', async t => {
+  const { open, path, read, count } = journalFixture(t);
+  writeFileSync(path + '.tmp', 'old incomplete bytes');
+  utimesSync(path + '.tmp', new Date(0), new Date(0));
+  const lock = path + '.lock';
+  mkdirSync(lock);
+  const marker = pid => join(lock, 'writer-' + pid + '-23dbda31-f615-4061-8bd9-6accb42000af');
+  writeFileSync(marker(process.pid), 'pending');
+  const engine = open();
+  const { plan } = engine.preflight();
+  assert.equal(engine.start({ planId: plan.id, disclosureHash: plan.disclosureHash, accepted: true }).ok, false);
+  assert.equal(count(), 0);
+  assert.equal(readFileSync(marker(process.pid), 'utf8'), 'pending');
+  unlinkSync(marker(process.pid));
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  assert.equal(child.status, 0);
+  writeFileSync(marker(child.pid), 'orphaned pending write');
+  const next = open();
+  launch(next, { groups: ['instructions'] }); await next.task;
+  assert.equal(count(), 4);
+  assert.equal(read().state, 'completed');
+  assert.equal(readFileSync(path + '.tmp', 'utf8'), 'old incomplete bytes');
 });

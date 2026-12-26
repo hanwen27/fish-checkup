@@ -1,3 +1,8 @@
+import { memoryRetrievalSignal } from './passive-diagnostics.mjs';
+import { assessContextFit } from './context-fit.mjs';
+import { promptLevel } from './prompt-load.mjs';
+import { MIN_USAGE_SAMPLE } from './usage-metrics.mjs';
+
 const isNum = (value) => typeof value === 'number' && Number.isFinite(value);
 export function formatPct(rate) {
   const percent = rate * 100;
@@ -7,7 +12,6 @@ const countFormatter = new Intl.NumberFormat('en-US');
 export function formatCount(value) {
   return countFormatter.format(value);
 }
-const stateOf = (dimension) => ['bad', 'warn'].includes(dimension?.state) ? dimension.state : 'ok';
 const text = (language, value, en) => {
   if (Array.isArray(value)) return text(language, ...value);
   if (value && typeof value === 'object') return language === 'en' ? value.en : value.zh;
@@ -22,7 +26,49 @@ const item = (id, status, language, zh, en, detailZh, detailEn, targetView = nul
   targetLabel: targetLabel == null ? null : text(language, targetLabel),
 });
 
-export function buildOperationalQa({ report = null, passive = null, runtimeStats = null, dynamicExtensions = [], language = 'zh' } = {}) {
+function memoryAnswer(diagnostics, dimension, language) {
+  const { overview, telemetry } = diagnostics ?? {};
+  const ws = diagnostics?.workspace ?? overview?.workspace;
+  const answer = (status, copy, zh, en, deep = false) => item('memory', status, language,
+    ['好像记不住事？', 'Does memory seem unreliable?'], copy, zh, en,
+    deep ? 'deep-checkup' : 'memory-coverage',
+    text(language, deep ? ['隔离召回体测', 'Isolated recall test'] : ['记忆状态', 'Memory status']));
+  if (ws?.readable === false && ws.state !== 'unknown') {
+    return answer('bad', ['本地记忆目录缺失或无法读取。', 'The local memory directory is missing or unreadable.'],
+      '请检查工作区路径和读取权限。', 'Check the workspace path and read permissions.');
+  }
+  if (ws?.fileProblem || ws?.partial || ['bad', 'warn'].includes(dimension?.state)) {
+    return answer('warn', ['记忆文件检查发现异常。', 'The memory file check found an issue.'],
+      '请查看记忆状态，核对文件和子目录是否可读。', 'Open Memory status to check file and subdirectory access.');
+  }
+  if (overview?.loadFailures > 0) {
+    return answer('warn', ['有记忆插件加载失败。', 'A memory extension failed to load.'],
+      '在宿主扩展页查看失败详情。', 'Check the Extensions page in the host for details.');
+  }
+  if (overview?.pluginFailures > 0) {
+    return answer('warn', ['记忆插件的调用或回执有失败信号。', 'Memory plugin logs contain failure signals.'],
+      `观察到 ${formatCount(overview.pluginFailures)} 条失败信号，建议查看插件记录。`,
+      `Observed ${formatCount(overview.pluginFailures)} failure signals. Review the plugin logs.`);
+  }
+  const signal = memoryRetrievalSignal(telemetry);
+  if (!signal.enough) {
+    return answer('unknown', ['检索样本不足，暂时无法判断召回效果。', 'Not enough retrieval data to assess recall.'],
+      '文件可读或插件有调用，都无法证明写入和召回成功。',
+      'Readable files or plugin calls alone cannot confirm successful writes or recall.');
+  }
+  const tool = telemetry?.triggers?.tool;
+  const counts = isNum(tool?.hits) ? `${formatCount(tool.hits)}/${formatCount(tool.hitSamples ?? tool.total)} · ` : '';
+  const rate = counts + formatPct(signal.rate);
+  return answer(signal.lowHit ? 'warn' : 'ok',
+    signal.lowHit
+      ? ['检索命中率偏低，建议做隔离召回体测。', 'Retrieval hit rate is low. Try an isolated recall test.']
+      : ['本次样本的检索命中率未低于提示线。', 'The sampled retrieval hit rate is above or at the alert threshold.'],
+    `${tool ? '主动检索' : '综合检索'}命中率 ${rate}，提示线 35%。未测试写入。`,
+    `${tool ? 'Active' : 'Overall'} retrieval hit rate: ${rate}. Alert threshold: 35%. Writes were not tested.`,
+    signal.lowHit);
+}
+
+export function buildOperationalQa({ report = null, passive = null, runtimeStats = null, language = 'zh' } = {}) {
   const dimensions = report?.hardware?.dimensions ?? [];
   const dimension = (id) => dimensions.find((entry) => entry?.id === id) ?? null;
   const stability = dimension('stability');
@@ -32,132 +78,129 @@ export function buildOperationalQa({ report = null, passive = null, runtimeStats
   const context = dimension('context');
   const usage = passive?.usage;
   const toolStatus = passive?.toolHealth?.status;
-  const requests = isNum(usage?.requests) ? usage.requests : 0;
-  const latencyKnown = latency?.score != null && latency?.state !== 'unknown';
-  const stabilityKnown = stability?.score != null && stability?.state !== 'unknown';
+  const latencyKnown = isNum(latency?.score) && latency?.state === 'ok';
+  const stabilityKnown = isNum(stability?.score) && stability?.state === 'ok';
   const stabilityBad = ['bad', 'warn'].includes(stability?.state);
+  const latencyBad = ['bad', 'warn'].includes(latency?.state);
   const toolBad = toolStatus === 'high-failure-rate';
-  const slowStatus = stabilityBad
-    ? stability.state
-    : toolBad && stateOf(latency) === 'ok'
-      ? 'warn'
-      : stateOf(latency);
-  const slow = !latencyKnown && !stabilityKnown && !toolBad
-    ? item('slow', 'unknown', language, ['服务稳定和响应还顺吗？', 'Are service stability and latency healthy?'], ['耗时与调用样本还不够，暂时无法判断。', 'There are not enough call or timing samples to tell yet.'], latency?.headline ?? stability?.headline ?? '尚无可用稳定性或延迟证据。', latency?.headline ?? stability?.headline ?? 'No usable stability or latency evidence is available.')
-    : item('slow', slowStatus, language,
-      ['服务稳定和响应还顺吗？', 'Are service stability and latency healthy?'],
-      stabilityBad
-        ? [stability?.headline || '模型调用报错率偏高，影响实际响应体验。', 'Model-call failure rate is elevated and impacts reliability.']
-        : toolBad
-          ? ['工具调用失败和重试可能拖慢响应；请检查延迟细节。', 'Tool-call failures and retries may slow responses; review latency details.']
-          : stateOf(latency) === 'ok'
-            ? ['调用稳定且响应速度正常，未见明显拖慢。', 'Calls look stable and response latency is healthy.']
-            : ['首字或完整回复耗时偏慢，可查看延迟细节。', 'First-token or full-reply latency is elevated; review latency details.'],
-      [stabilityBad ? (stability?.suggestion ?? '') : '', latency?.headline ?? (toolStatus ? `工具健康状态：${toolStatus}` : '')].filter(Boolean).join(' ') || '已核查近期调用稳定与响应速度。',
-      [stabilityBad ? 'Review failure trend by day or upstream model; aborted runs are excluded.' : '', latency?.headline ? `Latency: ${latency.headline}` : (toolStatus ? `Tool health: ${toolStatus}` : '')].filter(Boolean).join(' ') || 'Checked recent call stability and latency.',
-      'deep-checkup', text(language, ['稳定性与延迟细节', 'Stability & latency details']));
-  const comparisonHigh = usage?.comparisons?.some((comparison) => comparison?.state === 'higher');
-  const rawLowCache = (usage?.cacheRate !== null && isNum(usage?.cacheRate) && usage.cacheRate < 0.6) || ['warn', 'bad'].includes(cache?.state);
-  const costKnown = requests > 0 || cache?.score != null;
-  const extensions = Array.isArray(dynamicExtensions) ? dynamicExtensions
-    .filter((name) => typeof name === 'string')
-    .map((name) => name.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 80))
-    .filter(Boolean).slice(0, 20) : [];
-  const prefixChanges = cache?.evidence?.some((entry) => entry.label === '前缀哈希变化' && parseFloat(entry.value) > 0);
-  const explainedPrefixChurn = Boolean(rawLowCache && !comparisonHigh && (extensions.length > 0 || prefixChanges));
-  const lowCacheWarn = rawLowCache && !explainedPrefixChurn;
-  const prefixHint = rawLowCache && (extensions.length > 0 || prefixChanges)
-    ? text(language, '多个扩展实时刷新开头内容会降低前缀缓存命中，属正常预期，并非配置出错；目前单次均耗也未见异常暴涨。', 'Likely caused by extensions refreshing the prompt prefix, which is expected rather than a broken setup; average cost per request stays steady.') : '';
-  const cost = !costKnown
-    ? item('cost', 'unknown', language, ['这几天变贵了吗？', 'Has usage become more expensive?'], ['用量样本还不够，暂时无法判断。', 'There is not enough usage data to tell yet.'], '没有有效用量或缓存维度数据。', 'No valid usage or cache-dimension data is available.')
-    : item('cost', comparisonHigh || lowCacheWarn ? 'warn' : 'ok', language, ['这几天变贵了吗？', 'Has usage become more expensive?'],
-      lowCacheWarn
-        ? ['这几天输入费用偏高，主要是缓存命中率偏低。', 'Input cost ran higher these days, mainly due to low cache hit rate.']
-        : comparisonHigh
-          ? ['单次平均消耗高出历史参考至少 1.5 倍。', 'Average consumption per request is at least 1.5× the historical reference.']
-          : explainedPrefixChurn
-            ? ['缓存命中偏低属多扩展动态刷新所致，目前费用暂稳。', 'Lower cache hit rate reflects live extension prefix refreshes; overall cost remains steady.']
-            : ['暂未发现明显费用异常。', 'No clear cost issue is indicated.'],
-      (usage?.cacheRate != null ? `缓存命中率 ${formatPct(usage.cacheRate)}。` : usage?.worldReported ?? '费用参考来自已有用量统计。') + prefixHint, (usage?.cacheRate != null ? `Cache hit rate: ${formatPct(usage.cacheRate)}.` : 'Based on available usage statistics.') + (prefixHint ? ` ${prefixHint}` : ''), 'tokens', text(language, ['查看用量', 'View usage']));
-  const overview = passive?.memory?.overview;
-  const telemetry = passive?.memory?.telemetry;
-  let memoryItem;
-  if (overview?.workspace?.readable === false) memoryItem = item('memory', 'bad', language, ['好像记不住事？', 'Does memory seem unreliable?'], ['本地工作区记忆目录未就绪。', 'The local workspace memory directory is not ready.'], '请检查记忆目录可读性与配置。', 'Check memory-directory access and configuration.', 'memory-coverage', text(language, ['记忆状态', 'Memory status']));
-  else if (telemetry?.triggers) {
-    const tool = telemetry.triggers.tool;
-    const privateAuto = telemetry.triggers.privateAuto;
-    const lowHit = tool?.total >= 3 && isNum(tool.hitRate) && tool.hitRate < 0.35;
-    const active = (tool?.hits ?? 0) > 0 || (privateAuto?.injected ?? 0) > 0 || (overview?.pluginCalls ?? 0) > 0 || (telemetry.entriesRecent ?? 0) > 0;
-    const status = lowHit ? 'warn' : active ? 'ok' : 'unknown';
-    memoryItem = item('memory', status, language,
-      ['好像记不住事？', 'Does memory seem unreliable?'],
-      lowHit ? ['主动检索命中偏低，建议做隔离召回体测。', 'Active retrieval has a low hit rate; run an isolated recall test.']
-        : active ? ['记忆写入与检索管道正常。', 'Memory writing and retrieval pipelines are working.']
-          : ['尚无检索命中或条目写入证据，暂时无法判断。', 'No retrieval hits or memory writes are available to assess yet.'],
-      `主动检索 ${formatCount(tool?.hits ?? 0)}/${formatCount(tool?.total ?? 0)} 命中 · 私聊/自动实注入 ${formatCount(privateAuto?.injected ?? 0)} 次；群聊背景扫描不计入好坏。`,
-      `Active retrieval: ${formatCount(tool?.hits ?? 0)}/${formatCount(tool?.total ?? 0)} hits; private/automatic injections: ${formatCount(privateAuto?.injected ?? 0)}. Group background scans do not affect this assessment.`,
-      lowHit ? 'deep-checkup' : 'memory-coverage', text(language, lowHit ? ['隔离召回体测', 'Isolated recall test'] : ['记忆状态', 'Memory status']));
+  const slowStatus = [stability?.state, latency?.state].includes('bad') ? 'bad'
+    : stabilityBad || latencyBad || toolBad ? 'warn'
+    : latencyKnown && stabilityKnown ? 'ok' : 'unknown';
+  let response = ['耗时与调用样本还不够，暂时无法判断。', 'There are not enough timing or call samples yet.'];
+  if (stabilityBad) response = [stability?.headline || '模型调用报错率偏高。', 'The observed model-call failure rate is elevated.'];
+  else if (latencyBad) response = ['回复耗时偏长，请核对延迟记录。', 'Response times are elevated. Check the latency records.'];
+  else if (toolBad) response = ['工具调用或回执中失败信号较多，建议复核原始记录。', 'Tool records frequently contain failure signals. Review the original logs.'];
+  else if (latencyKnown && stabilityKnown) response = ['调用失败率和响应耗时均未触发提醒。', 'No alerts for call failure rate or latency.'];
+  else if (stabilityKnown) response = ['调用失败率未触发提醒，耗时样本不足。', 'No failure-rate alert. Latency samples are insufficient.'];
+  else if (latencyKnown) response = ['响应耗时未触发提醒，稳定性样本不足。', 'No latency alert. Stability samples are insufficient.'];
+  const slow = item('slow', slowStatus, language,
+    ['服务稳定和响应还顺吗？', 'Are service stability and latency healthy?'], response,
+    [stabilityBad ? stability.suggestion : '', latency?.headline, toolBad ? passive.toolHealth.message : ''].filter(Boolean).join(' ')
+      || '分别根据有效模型调用和带耗时的成功请求判断。',
+    'Stability uses calls with known outcomes. Latency uses timed successful calls.',
+    'deep-checkup', text(language, ['稳定性与延迟细节', 'Stability & latency details']));
+  if (stability?.httpErrors) {
+    slow.detail += language === 'en'
+      ? ` Failed main-session request codes reported in logs (${stability.httpErrors}). HTTP responses do not identify the failure cause.`
+      : ` 主会话日志记录的失败 HTTP 状态（${stability.httpErrors}），状态码本身不能确定故障根因。`;
   }
-  else if (memory?.score == null && !overview && !telemetry) memoryItem = item('memory', 'unknown', language, ['好像记不住事？', 'Does memory seem unreliable?'], ['记忆诊断数据还不够，暂时无法判断。', 'There is not enough memory-diagnostic data to tell yet.'], '尚无记忆维度、概览或遥测数据。', 'No memory dimension, overview, or telemetry is available.');
-  else {
-    const lowHit = isNum(telemetry?.hitRate) && telemetry.hitRate < 0.35;
-    const memoryWarn = lowHit || ['warn', 'bad'].includes(memory?.state);
-    memoryItem = item('memory', memoryWarn ? 'warn' : 'ok', language, ['好像记不住事？', 'Does memory seem unreliable?'], memoryWarn ? [lowHit ? '记忆已录入但命中率偏低；建议做隔离召回体测。' : '记忆或提示词空间存在压力；建议做隔离召回体测。', lowHit ? 'Memory is recorded, but retrieval is low; run an isolated recall test.' : 'Memory or prompt space is under pressure; run an isolated recall test.'] : ['本地记忆与插件读写未见异常。', 'Local memory and plugin read/write show no clear issue.'], lowHit ? `命中率 ${formatPct(telemetry.hitRate)}。` : memory?.headline ?? '根据现有记忆诊断信息判断。', lowHit ? `Hit rate: ${formatPct(telemetry.hitRate)}.` : memory?.headline ?? 'Based on available memory diagnostics.', memoryWarn ? 'deep-checkup' : 'memory-coverage', text(language, memoryWarn ? ['隔离召回体测', 'Isolated recall test'] : ['记忆状态', 'Memory status']));
-  }
+  const todayHigh = usage?.todayComparisons?.some(row => row?.state === 'higher');
+  const highUsage = todayHigh || usage?.comparisons?.some(row => row?.state === 'higher');
+  const comparable = highUsage || usage?.comparisons?.some(row => row?.state === 'within-reference');
+  const cacheSamples = usage?.cacheKnown ?? usage?.requests ?? 0;
+  const paired = Number.isInteger(usage?.cacheKnown);
+  const sparse = cacheSamples < MIN_USAGE_SAMPLE && (paired || !isNum(cache?.cacheRate));
+  const rate = paired ? (cacheSamples > 0 ? usage.cacheRate : null)
+    : usage?.cacheRate ?? cache?.cacheRate;
+  const knownRate = isNum(rate) && rate >= 0 && rate <= 1;
+  const lowCache = knownRate ? !sparse && rate < 0.6 : !paired && ['warn', 'bad'].includes(cache?.state);
+  const prefixChanged = cache?.prefixChanges > 0;
+  const costStatus = highUsage || lowCache ? 'warn' : comparable ? 'ok' : 'unknown';
+  const costAnswer = todayHigh
+    ? ['今日部分模型和角色的单次平均用量达到历史参考的 1.5 倍或以上，全天结果待确认。', 'Today so far, usage per call in some model and role groups is at least 1.5× the historical baseline.']
+    : highUsage
+      ? ['部分同模型、同角色的单次用量达到历史参考的 1.5 倍或以上。', 'Usage per call reached at least 1.5× the historical baseline in some model and role groups.']
+      : lowCache
+        ? ['缓存命中率偏低，建议核对模型缓存支持和请求前缀。', 'Cache hit rate is low. Check model caching support and request prefixes.']
+        : comparable
+          ? ['可比较的单次用量未达到历史参考的 1.5 倍。', 'Usage per call stayed below 1.5× the baseline in comparable groups.']
+          : ['历史样本不足，暂时无法判断用量变化。', 'There is too little history to assess changes in usage.'];
+  const cost = item('cost', costStatus, language,
+    ['这几天用量变高了吗？', 'Has usage increased recently?'], costAnswer,
+    [
+      knownRate ? `缓存命中率 ${formatPct(rate)}。` : '缓存命中率未知。',
+      sparse && knownRate ? `仅 ${cacheSamples} 条配对记录，未达到 ${MIN_USAGE_SAMPLE} 条提示门槛。` : '',
+      lowCache && prefixChanged ? '检测到前缀变化，原因待查。' : '',
+      '用量变化不能直接推算账单。',
+    ].join(''),
+    [
+      knownRate ? `Cache hit rate: ${formatPct(rate)}.` : 'Cache hit rate is unknown.',
+      sparse && knownRate ? `Only ${cacheSamples} paired records. Alerts require ${MIN_USAGE_SAMPLE}.` : '',
+      lowCache && prefixChanged ? 'The prefix changed. The cause is unknown.' : '',
+      'Usage alone does not determine the bill.',
+    ].filter(Boolean).join(' '), 'tokens', text(language, ['查看用量', 'View usage']));
+  const memoryItem = memoryAnswer(passive?.memory, memory, language);
   const passiveContext = passive?.context;
   const configured = passiveContext?.configured;
-  const modelWindow = passiveContext?.modelWindow;
   const p90 = passiveContext?.p90Input;
   const inputSamples = isNum(passiveContext?.inputSamples) ? passiveContext.inputSamples : 0;
   const nearCount = isNum(passiveContext?.samplesNearTarget) ? passiveContext.samplesNearTarget : 0;
   const pct = runtimeStats?.windowPct;
-  const hasRuntimeTok = isNum(runtimeStats?.totalEstTokens) && runtimeStats.totalEstTokens > 0;
-  const contextKnown = hasRuntimeTok || isNum(p90) || context?.score != null;
-  const exceeds = isNum(configured) && configured > 0 && isNum(modelWindow) && modelWindow > 0 && configured > modelWindow;
-  const prefixHeavy = isNum(pct) && pct >= 18;
-  const nearRatio = inputSamples > 0 ? nearCount / inputSamples : 0;
-  const p90Near = isNum(configured) && configured > 0 && isNum(p90) && p90 >= configured * 0.85;
-  const nearWarn = inputSamples >= 5 ? (nearRatio >= 0.15 || p90Near) : nearCount > 0;
+  const { status: fitStatus, exceeds, tightHeadroom, frequentNear: nearWarn, nearRatio, p90OverTarget } = assessContextFit(passiveContext);
+  const prefixHeavy = promptLevel(pct, runtimeStats?.heavyPromptPct) === 'heavy';
   const configWarn = ['warn', 'bad'].includes(context?.state);
-  const contextWarn = prefixHeavy || nearWarn || configWarn;
+  const contextWarn = prefixHeavy || fitStatus === 'warn' || configWarn;
   const contextStatus = exceeds ? 'bad' : contextWarn ? 'warn' : 'ok';
   const contextAnswer = exceeds
     ? ['配置的上下文目标超出模型标称窗口。', 'The configured context target exceeds the model’s stated window.']
     : prefixHeavy
       ? ['常驻运行提示词占窗偏高，可按需精简大头模块。', 'Runtime prompts occupy a large share of the window; consider trimming heavy blocks.']
-      : nearWarn
-        ? ['近期较多对话输入接近设定上限阈值。', 'Recent conversation inputs frequently approach the configured target.']
-        : configWarn
-          ? ['上下文参数还有调优空间，当前占用不高。', 'Context parameters have room for tuning while current occupancy stays low.']
-          : ['当前上下文设置合理，占用处在舒适区。', 'Context settings look balanced and usage stays comfortable.'];
-  const nearNoteZh = nearWarn && inputSamples > 0
+      : p90OverTarget
+        ? ['历史输入 P90 超过当前配置目标，请结合模型和配置变化核对。', 'Historical P90 input exceeds the current target. Check model and configuration changes.']
+        : nearWarn
+          ? ['近期较多对话输入接近设定上限阈值。', 'Recent conversation inputs frequently approach the configured target.']
+          : tightHeadroom
+            ? ['配置目标超过模型窗口的九成，输出余量偏紧。', 'The target leaves less than 10% headroom in the model window.']
+            : configWarn
+              ? ['上下文配置触发提醒，建议核对目标和模型窗口。', 'Review the context target and model window.']
+              : ['已核对的配置和历史输入样本处在舒适区，实时占用未知。', 'The target and historical input sample are within range. Live occupancy is unknown.'];
+  const nearNoteZh = nearWarn && nearRatio !== null
     ? `近 ${formatCount(inputSamples)} 笔中有 ${formatCount(nearCount)} 笔接近阈值（${formatPct(nearRatio)}）。`
     : '';
-  const nearNoteEn = nearWarn && inputSamples > 0
+  const nearNoteEn = nearWarn && nearRatio !== null
     ? `${formatCount(nearCount)}/${formatCount(inputSamples)} requests neared target (${formatPct(nearRatio)}).`
     : '';
   const contextDetailZh = [
     isNum(pct) ? `运行提示词约占标称窗口 ${formatPct(pct / 100)}。` : '',
-    isNum(p90) ? `P90 输入参考：${formatCount(p90)} tokens${isNum(configured) && configured > 0 ? `（上限 ${formatCount(configured)}）` : ''}。` : '',
+    isNum(p90) ? `P90 输入参考：${formatCount(p90)} tokens${isNum(configured) && configured > 0 ? `（当前目标 ${formatCount(configured)}）` : ''}。` : '',
+    passiveContext?.estimatedInputSamples > 0 ? `含 ${formatCount(passiveContext.estimatedInputSamples)} 条输入估算。` : '',
     nearNoteZh,
   ].filter(Boolean).join(' ') || context?.headline || '根据现有上下文数据判断。';
   const contextDetailEn = [
     isNum(pct) ? `Runtime prompt uses about ${formatPct(pct / 100)} of the stated window.` : '',
     isNum(p90) ? `P90 input reference: ${formatCount(p90)} tokens${isNum(configured) && configured > 0 ? ` (target ${formatCount(configured)})` : ''}.` : '',
+    passiveContext?.estimatedInputSamples > 0 ? `Includes ${formatCount(passiveContext.estimatedInputSamples)} estimated inputs.` : '',
     nearNoteEn,
   ].filter(Boolean).join(' ') || context?.headline || 'Based on available context data.';
-  const contextItem = !contextKnown && !exceeds
-    ? item('context', 'unknown', language, ['上下文设置合适吗？', 'Is the context setting appropriate?'], ['上下文使用样本还不够，暂时无法判断。', 'There is not enough context-usage data to tell yet.'], '缺少运行体量、P90 或上下文维度数据。', 'Runtime size, P90, and context-dimension data are unavailable.')
+  const contextItem = fitStatus === 'unknown' && !contextWarn
+    ? item('context', 'unknown', language, ['上下文设置合适吗？', 'Is the context setting appropriate?'], ['模型窗口、配置或输入样本不足，暂不能判断适配性。', 'Model window, target or input samples are missing.'], contextDetailZh, contextDetailEn, 'context-fit', text(language, ['上下文适配', 'Context fit']))
     : item('context', contextStatus, language, ['上下文设置合适吗？', 'Is the context setting appropriate?'], contextAnswer, contextDetailZh, contextDetailEn, 'context-fit', text(language, ['上下文适配', 'Context fit']));
   const items = [slow, cost, memoryItem, contextItem];
   const flagged = items.filter((entry) => ['bad', 'warn'].includes(entry.status));
   const state = items.every((entry) => entry.status === 'unknown') ? 'insufficient' : 'ready';
   const shortLabel = {
     slow: text(language, '稳定与响应', 'stability and latency'),
-    cost: text(language, '近期花费', 'usage cost'),
-    memory: text(language, '记忆召回', 'memory recall'),
+    cost: text(language, '用量与缓存', 'usage and caching'),
+    memory: text(language, '记忆状态', 'memory status'),
     context: text(language, '上下文设置', 'context window'),
   };
-  const headline = flagged.length ? text(language, `先看${flagged.slice(0, 2).map((entry) => shortLabel[entry.id] ?? entry.id).join('与')}：${flagged[0].answer}`, `Check ${flagged.slice(0, 2).map((entry) => shortLabel[entry.id] ?? entry.id).join(' and ')} first: ${flagged[0].answer}`) : state === 'insufficient' ? text(language, '运行样本不足，暂不能判断四项健康情况。', 'There is not enough runtime data to assess the four areas.') : text(language, '四项基础运行指标都在舒适区。', 'All four baseline operational indicators are in a comfortable range.');
+  const headline = flagged.length
+    ? text(language, `先看${flagged.slice(0, 2).map(entry => shortLabel[entry.id]).join('与')}：${flagged[0].answer}`,
+      `Check ${flagged.slice(0, 2).map(entry => shortLabel[entry.id]).join(' and ')} first: ${flagged[0].answer}`)
+    : state === 'insufficient'
+      ? text(language, '运行样本不足，暂不能判断四项健康情况。', 'There is not enough runtime data to assess the four areas.')
+      : items.some(entry => entry.status === 'unknown')
+        ? text(language, '已检查的项目未见明显异常，部分项目样本不足。', 'No alerts in assessed areas. Some areas lack sufficient data.')
+        : text(language, '四项基础检查均未触发提醒。', 'None of the four checks triggered an alert.');
   return { state, headline, items, limitations: text(language, '结论仅基于当前提供的诊断样本；缺失数据不代表正常。', 'Conclusions use only the supplied diagnostic samples; missing data does not imply normal operation.') };
 }

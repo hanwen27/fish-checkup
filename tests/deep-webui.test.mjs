@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeDocument, makeCtx } from './_fake-dom.mjs';
-import { DeepCheckup } from '../src/deep-checkup.mjs';
+import { DeepCheckup, deepReportText } from '../src/deep-checkup.mjs';
 import { makeDeepCheckupPanel } from '../src/deep-webui.mjs';
 const panels = { panels: { 'deep-checkup': makeDeepCheckupPanel() } };
 
@@ -33,22 +33,30 @@ test('unavailable native executor renders an honest blocker and disables model l
   ctx._abort();
 });
 
-test('report explains results before evidence and keeps prices out of every visible stage', async () => {
+async function completedEngine(receipt = {}, options = {}) {
   const executor = {
     inspect: () => ({ model: 'fixture', fingerprint: 'v1', dataScope: '合成数据', contextWindow: 128000,
       capabilities: Object.fromEntries(['isolated', 'noTools', 'noMemoryWrites', 'singleAttempt', 'hardLimits', 'usage', 'abort'].map((key) => [key, true])) }),
     reserve: () => ({ inputTokens: 500, outputTokens: 512, maxCostCny: .001 }),
-    execute: async ({ testCase }) => ({ ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: .001 }),
+    execute: async ({ testCase }) => ({ ok: true, text: JSON.stringify(testCase.expected), inputTokens: 100, outputTokens: 10, costCny: null, costUsd: null, ...receipt }),
   };
   const engine = new DeepCheckup({ executor, save() {} });
-  const plan = engine.preflight().plan;
+  const plan = engine.preflight(options).plan;
   engine.start({ planId: plan.id, disclosureHash: plan.disclosureHash, accepted: true });
   await engine.task;
+  return engine;
+}
+
+test('report explains results before evidence and never invents missing prices', async () => {
+  const engine = await completedEngine();
   const ctx = setup(engine);
   await panels.panels['deep-checkup'].mount(ctx);
   for (const tab of ['启动前', '运行中', '结果报告']) {
     control(ctx.root, tab).listeners.click[0]();
-    assert.doesNotMatch(ctx.root.textContent, /¥|费用|人民币|价格/);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.doesNotMatch(ctx.root.textContent, /¥[0-9]|US\$[0-9]|实际费用为零/);
+    if (tab === '运行中') assert.match(ctx.root.textContent, /服务端费用回报接口未回报完整金额，实际消费未知/);
+    if (tab === '结果报告') assert.match(ctx.root.textContent, /费用金额：接口未回报完整金额，实际消费未知/);
   }
   assert.ok(ctx.root.textContent.indexOf('结果速读') < ctx.root.textContent.indexOf('分项结果与证据'));
   assert.match(ctx.root.textContent, /对你意味着什么/);
@@ -62,6 +70,51 @@ test('report explains results before evidence and keeps prices out of every visi
   assert.match(ctx.root.textContent, /证据强度/);
   assert.match(ctx.root.textContent, /无效请求/);
   ctx._abort();
+});
+
+test('progress, results and export agree on Go allowance, including a real zero charge', async () => {
+  for (const receipt of [
+    { costUsd: 0, listCostUsd: 0.0047, allowanceUsd: 0.0008, billingSource: 'go' },
+    { allowanceUsd: 0.0008, billingSource: 'go' },
+  ]) {
+    const engine = await completedEngine(receipt, { groups: ['instructions'] });
+    const line = engine.status().report.costSummary;
+    assert.match(line, /服务端标记来源 go，套餐额度消耗 US\$0\.0032，未换算成人民币/);
+    if (receipt.costUsd === 0) assert.match(line, /实际费用 US\$0，目录价 US\$0\.0188/);
+    else assert.match(line, /实际费用未知/);
+    assert.ok(deepReportText(engine.run).includes(line));
+    const ctx = setup(engine);
+    await panels.panels['deep-checkup'].mount(ctx);
+    for (const tab of ['运行中', '结果报告']) {
+      await control(ctx.root, tab).listeners.click[0]();
+      assert.ok(ctx.root.textContent.includes(line), tab);
+      assert.doesNotMatch(ctx.root.textContent, /¥|免费|undefined|NaN/);
+    }
+    ctx._abort();
+  }
+});
+
+test('history identifies the original run and blocks an export after another run supersedes it', async t => {
+  const engine = await completedEngine({}, { groups: ['instructions'] });
+  engine.timezone = 'Asia/Shanghai';
+  engine.run.startedAt = Date.parse('2026-12-04T09:04:23Z');
+  const ctx = setup(engine);
+  t.after(() => ctx._abort());
+  const invoke = ctx.invoke;
+  let exported;
+  ctx.invoke = async (method, args) => {
+    if (method !== 'deepText') return invoke(method, args);
+    exported = args;
+    return { ok: false, error: 'storage-changed' };
+  };
+  await panels.panels['deep-checkup'].mount(ctx);
+  await control(ctx.root, '结果报告').listeners.click[0]();
+  assert.match(ctx.root.textContent, /检测开始于 2026-12-04 17:04:23 GMT\+8/);
+  assert.match(ctx.root.textContent, /成绩仅反映检测当时的模型、配置和所选题目/);
+  assert.match(ctx.root.textContent, /Token 计量完整/);
+  await control(ctx.root, '导出文字报告').listeners.click[0]();
+  assert.deepEqual(exported, [engine.run.id]);
+  assert.match(ctx.root.textContent, /检测记录已经更新，请刷新后再导出/);
 });
 
 test('quote enables consent, and changing a selected group invalidates it', async () => {
@@ -84,4 +137,22 @@ test('quote enables consent, and changing a selected group invalidates it', asyn
   assert.equal(control(ctx.root, '开始深度体检').disabled, true);
   assert.match(ctx.root.textContent, /待预检/);
   ctx._abort();
+});
+
+test('Go preflight warns that local protocol detection does not confirm usage eligibility', async t => {
+  for (const missing of [true, false]) {
+    const executor = {
+      inspect: () => missing ? { blockers: ['opencode-go-key-unavailable'] }
+        : { model: 'fixture', openCodeGo: true, fingerprint: 'v1', dataScope: '合成数据', contextWindow: 128000,
+          capabilities: Object.fromEntries(['isolated', 'noTools', 'noMemoryWrites', 'singleAttempt', 'hardLimits', 'usage', 'abort'].map(key => [key, true])) },
+      reserve: () => ({ inputTokens: 500, outputTokens: 512, maxCostCny: 0 }),
+      execute: async () => assert.fail('must stay local'),
+    };
+    const ctx = setup(new DeepCheckup({ executor, save() {} }));
+    t.after(() => ctx._abort());
+    await panels.panels['deep-checkup'].mount(ctx);
+    assert.match(ctx.root.textContent, missing ? /OpenCode Go 专用密钥/ : /OpenCode Go.*确认规则前不要发起真实请求/);
+    assert.doesNotMatch(ctx.root.textContent, /少量 Token|已验证可用/);
+    assert.equal(control(ctx.root, '开始深度体检').disabled, true);
+  }
 });

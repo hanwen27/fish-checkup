@@ -1,0 +1,11 @@
+.env
+.env.*
+*secret*
+*token*
+*.zip
+*.tgz
+node_modules/
+backups/
+PROJECT_STATE.md
+NOTES.md
+*.log

@@ -42,16 +42,14 @@ export function makeMentalCheckupPanel() {
           }
         } catch {}
         if (typeof document.execCommand === 'function') {
+          const ta = make('textarea');
           try {
-            const ta = make('textarea');
             ta.value = textToCopy;
             ta.style.position = 'fixed'; ta.style.opacity = '0';
             document.body?.append?.(ta);
             ta.select?.();
-            const ok = document.execCommand('copy');
-            ta.remove?.();
-            return ok;
-          } catch {}
+            return document.execCommand('copy');
+          } catch {} finally { ta.remove?.(); }
         }
         return false;
       };
@@ -68,13 +66,15 @@ export function makeMentalCheckupPanel() {
           'no-readable-files': t('所选文件为空或当前不可读，请至少保留一个存在的文件。', 'Selected files are empty or unreadable.'),
           'already-running': t('当前已有体检或深读任务正在运行，请稍候。', 'Another checkup task is already running.'),
           'provider-protocol-unsupported': t('当前模型接口暂不支持隔离直连，请使用「一键复制无打扰排查包」（零消耗）。', 'Current provider protocol does not support isolated scan; use Copy Review Pack (0 tokens).'),
-          'provider-key-unavailable': t('当前提供方缺少可用 API 密钥，暂无法本机直连（可使用复制排查包）。', 'Provider API key missing for isolated scan (you can copy the review pack).'),
+          'opencode-go-key-unavailable': t('缺少 OpenCode Go 专用密钥。请核对提供方密钥或 OPENCODE_API_KEY，也可复制排查包。', 'Missing OpenCode Go key. Check the configured key or OPENCODE_API_KEY, or copy a review pack.'),
+        'opencode-go-endpoint-unsupported': t('当前 OpenCode Go 地址不支持深读，请核对 HTTPS 地址和接口类型。', 'Unsupported OpenCode Go endpoint. Check the HTTPS address and API type.'),
+        'provider-key-unavailable': t('当前提供方缺少可用 API 密钥，暂无法本机直连（可使用复制排查包）。', 'Provider API key missing for isolated scan (you can copy the review pack).'),
           'reservation-or-context-unavailable': t('所选文件合计超出当前模型上下文预算，请取消勾选部分可选文件后再试。', 'Selected files exceed current model context budget. Uncheck some optional files and retry.'),
           timeout: t('请求超时，已自动中止；不会写入任何记忆。', 'Request timed out and aborted safely; nothing was written.'),
           'request-failed': detail ? t(`接口请求失败（${detail}）`, `Request failed (${detail})`) : t('模型接口调用失败，可用复制排查包替代。', 'Model request failed. You can copy the review pack instead.'),
-          'empty-content-reasoning': detail || t('模型把输出额度耗在了思考过程，未写出正文（可减少勾选材料，或改用「一键复制无打扰排查包」）。', 'Model spent output budget on reasoning without returning JSON text. Try fewer files or Copy Review Pack.'),
+          'empty-content-reasoning': t('已上报输出用量，但没有收到有效正文，原因未知。可先复制排查包。', 'Output tokens were reported, but no usable text was returned. The cause is unknown. Try Copy Review Pack.'),
           'empty-response': detail || t('模型返回了空内容，建议改用「一键复制无打扰排查包」。', 'Model returned an empty response. Try Copy Review Pack instead.'),
-          'invalid-json': detail ? t(`模型返回格式未对齐 JSON（${detail}），可用复制排查包替代。`, `Model output was not valid JSON (${detail}). Try Copy Review Pack.`) : t('模型返回格式异常，可用复制排查包替代。', 'Model output was not valid JSON. Try Copy Review Pack.'),
+          'invalid-json': t('模型返回格式异常或缺少有效的报告正文。可先复制排查包。', 'The response was malformed or had no usable report. Try Copy Review Pack.'),
           'scan-failed': detail ? t(`隔离深读未能完成（${detail}），可用复制排查包替代。`, `Isolated scan failed (${detail}). You can copy the review pack instead.`) : t('隔离深读未能完成，可用「一键复制无打扰排查包」替代。', 'Isolated scan failed. You can copy the review pack instead.'),
         };
         const fallback = detail ? t(`操作未完成（${code || '未知状态'}：${detail}）`, `Operation could not complete (${code || 'unknown'}: ${detail})`) : t(`操作未完成（${code || '未知状态'}）`, `Operation could not complete (${code || 'unknown'})`);
@@ -103,126 +103,63 @@ export function makeMentalCheckupPanel() {
         return svg;
       };
 
-      const summarizeMentalHero = ({ qaData, fishData, rtData, scanData, activeTokens, activeLevel, activeLevelLabel, hasLiveRt, nameText }) => {
-        const items = Array.isArray(qaData?.items) ? qaData.items.filter((x) => x && typeof x === 'object') : [];
-        const byId = Object.fromEntries(items.map((x) => [x.id, x]));
-        const rules = byId.rules;
-        const distress = byId.distress;
-        const mood = byId.mood;
-        const consistency = byId.consistency;
-        const fishState = fishData?.status === 'insufficient'
-          ? 'unknown'
-          : (['ok', 'warn', 'bad'].includes(fishData?.status) ? fishData.status : 'unknown');
+      const qaLabel = (state) => ({
+        ok: t('本项未触发提醒', 'No alert in this sample'),
+        warn: t('留意', 'Review'), bad: t('需处理', 'Needs attention'), unknown: t('待确认', 'Unknown'),
+      })[state] ?? t('待确认', 'Unknown');
 
-        const heartWarn = distress?.status === 'warn' || distress?.status === 'bad' || mood?.status === 'warn' || mood?.status === 'bad';
-        const heartKnown = ['ok', 'warn', 'bad'].includes(distress?.status) || ['ok', 'warn', 'bad'].includes(mood?.status);
-        const ruleWarn = rules?.status === 'warn' || rules?.status === 'bad';
-        const toneWarn = fishState === 'warn' || fishState === 'bad';
-        const ruleKnown = ['ok', 'warn', 'bad'].includes(rules?.status) || ['ok', 'warn', 'bad'].includes(fishState);
-        const consistencyWarn = consistency?.status === 'warn' || consistency?.status === 'bad';
-        const loadWarn = activeLevel === 'heavy' || activeLevel === 'high';
-        const hasAnyKnown = items.some((x) => ['ok', 'warn', 'bad'].includes(x.status)) || fishState !== 'unknown';
-
-        let tone = 'muted';
-        if (scanData?.moodLevel === 'concern') tone = 'strain';
-        else if (scanData?.moodLevel === 'attention') tone = 'warm';
-        else if ((distress?.status === 'warn' && mood?.status === 'warn') || items.some((x) => x.status === 'bad')) tone = 'strain';
-        else if (heartWarn || consistencyWarn) tone = 'warm';
-        else if (hasAnyKnown) tone = 'calm';
-
-        let pillText = '';
-        let pillTone = 'ok';
-        if (tone === 'strain') {
-          pillText = t('建议多关心', 'Needs attention');
-          pillTone = 'bad';
-        } else if (heartWarn) {
-          pillText = t('心绪留意', 'Mood note');
-          pillTone = 'warn';
-        } else if (consistencyWarn) {
-          pillText = t('言行小反差', 'Slight drift');
-          pillTone = 'warn';
-        } else if (loadWarn) {
-          pillText = t('脑容量偏高', 'Load heavy');
-          pillTone = 'warn';
+      const summarizeMentalHero = ({ qaData, fishData, rtData, activeTokens, activeLevelLabel, loadKnown, loadWarn, hasLiveRt }) => {
+        const items = Array.isArray(qaData?.items) ? qaData.items.filter(Boolean) : [];
+        const { rules, distress, mood, consistency } = Object.fromEntries(items.map((x) => [x.id, x]));
+        const flagged = (entry) => ['warn', 'bad'].includes(entry?.status);
+        const checked = (entry) => entry?.status === 'ok' || flagged(entry);
+        const heartWarn = flagged(distress) || flagged(mood);
+        const ruleWarn = qaData?.rules?.constraintsHigh ?? flagged(rules);
+        const toneWarn = flagged(fishData);
+        const hasAll = [rules, distress, mood, consistency, fishData].every(checked) && loadKnown;
+        const needReview = heartWarn || ruleWarn || toneWarn || flagged(consistency) || loadWarn;
+        const urgent = (flagged(distress) && flagged(mood)) || items.some((x) => x.status === 'bad');
+        const tone = urgent ? 'strain' : needReview ? 'warm' : hasAll ? 'calm' : 'muted';
+        const pillTone = urgent ? 'bad' : needReview ? 'warn' : hasAll ? 'ok' : 'muted';
+        const pillText = needReview ? t('建议复核', 'Review') : hasAll ? t('未触发提醒', 'No alerts') : t('待采样', 'Pending');
+        let stateWord = t('部分项目还缺样本', 'More samples needed');
+        let lead = t('各项独立判断，缺少记录的项目暂不下结论。', 'Each check uses its own records. Missing evidence stays unknown.');
+        if (heartWarn) {
+          stateWord = flagged(distress) && flagged(mood) ? t('情绪均值偏低，笔记也有线索', 'Low mood average and note matches')
+            : flagged(distress) ? t('笔记命中自我怀疑线索', 'Self-doubt keywords in notes') : t('近期情绪均值偏低', 'Low recent mood average');
+          lead = t('可以对照近期记录和原句，看看这些信号出现在哪些情境。', 'Check the original wording and surrounding events for context.');
+        } else if (flagged(consistency)) {
+          stateWord = t('近期言行与测验基线有差异', 'Recent behavior differs from baseline');
+          lead = t('可在画像与观察里对照测验结果和近期样本。', 'Compare the recent sample with the baseline in Profile & Watch.');
         } else if (ruleWarn || toneWarn) {
-          pillText = t('规则可放宽', 'Rules tight');
-          pillTone = 'warn';
-        } else if (hasAnyKnown) {
-          pillText = t('状态舒展', 'Calm');
-          pillTone = 'ok';
-        } else {
-          pillText = t('待采样', 'Pending');
-          pillTone = 'muted';
+          stateWord = ruleWarn ? t('硬约束数量偏多', 'Many hard constraints') : t('样本中有重复表达模式', 'Repeated phrase patterns');
+          lead = t('结合下方命中的原句，判断是否需要调整。', 'Read the matched excerpts before deciding what to change.');
+        } else if (loadWarn) {
+          stateWord = t('运行提示词占窗偏高', 'High prompt load');
+          lead = t('可在体量构成里查看占比最高的模块。', 'See which blocks use the most space below.');
+        } else if (hasAll) {
+          stateWord = t('本次抽查未触发提醒', 'No alerts in this sample');
+          lead = t('初筛只检查已采集的记录和预设规则，仍需结合语境判断。', 'These checks cover sampled records and predefined patterns. Context matters.');
         }
 
-        let stateWord = t('样本还在积攒中', 'Gathering local signals');
-        if (tone === 'strain') {
-          stateWord = t(`需要多陪陪 ${nameText}`, `Check in with ${nameText}`);
-        } else if (heartWarn) {
-          stateWord = t('心绪或内耗出现波动', 'Mood or distress signals noted');
-        } else if (consistencyWarn && !ruleWarn && !toneWarn) {
-          stateWord = t('心境还稳，近期言行略反差', 'Steady mood, slight behavior drift');
-        } else if (hasAnyKnown && (ruleWarn || toneWarn)) {
-          stateWord = t('心境平稳，未见内耗', 'Mood calm, no distress');
-        } else if (tone === 'calm') {
-          stateWord = t('心境舒展自在', 'Calm & comfortable');
-        }
-
-        let lead = scanData?.headline || '';
-        if (!lead) {
-          if (!hasAnyKnown) {
-            lead = t('手账与对话样本还在积攒中，先看下方体量构成，等记录多了再看趋势。', 'Local journals and samples are still light; prompt load is already visible below.');
-          } else if (heartWarn) {
-            lead = t(`近期日记或情绪里出现内耗与偏低线索，建议点开下方详情多陪陪 ${nameText}。`, `Recent notes or mood lean heavy; check the details below and spend a little time with ${nameText}.`);
-          } else if ((ruleWarn || toneWarn) && !consistencyWarn) {
-            lead = t('近期情绪平稳、也未见委屈内耗；主要是规则约束或套话习惯稍紧，可按需放宽。', 'Mood and notes feel settled without distress; rules or phrasing patterns look slightly tight.');
-          } else if (consistencyWarn) {
-            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去画像与观察对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Profile & Watch.');
-          } else if (loadWarn) {
-            lead = t('情绪与规矩都不紧绷，但前级提示词占比偏高，可以留意下方大头模块。', 'Mood and rules look relaxed, though prompt load is running heavy—check the top blocks below.');
-          } else {
-            lead = t('最近情绪平稳、没有明显内耗，规矩边界和前级体量也都处在轻松区间。', 'Mood looks steady with no obvious distress, and both rules and prompt load stay comfortable.');
-          }
-        }
-
-        const moodOk = mood?.status === 'ok';
-        const distressOk = distress?.status === 'ok';
-        const heartFacetVal = !heartKnown
-          ? t('待更多样本', 'Needs more notes')
-          : (distress?.status === 'warn' || distress?.status === 'bad')
-            ? t(`发现 ${distress.snippets?.length ?? 1} 处内耗线索`, `${distress.snippets?.length ?? 1} distress clue(s)`)
-            : (mood?.status === 'warn' || mood?.status === 'bad')
-              ? t('近期情绪偏低', 'Mood leans low')
-              : (moodOk && distressOk)
-                ? t('情绪平稳 · 无内耗', 'Steady · no distress')
-                : distressOk
-                  ? t('无内耗 · 情绪待采样', 'No distress · mood pending')
-                  : t('情绪平稳 · 手账待补充', 'Mood steady · notes pending');
-        const heartFacetState = !heartKnown ? 'unknown' : (heartWarn ? 'warn' : 'ok');
-
-        const ruleOk = rules?.status === 'ok';
-        const toneOk = fishState === 'ok';
-        const ruleFacetVal = !ruleKnown
-          ? t('待更多样本', 'Needs more rules')
-          : (ruleWarn && toneWarn)
-            ? t(`约束偏多 · 套话 ${fmt(fishData?.hitCount ?? 0)} 处`, `Tight rules · ${fmt(fishData?.hitCount ?? 0)} tone hits`)
-            : ruleWarn
-              ? t('规则禁令偏紧', 'Rules lean tight')
-              : toneWarn
-                ? t(`偶有套话 (${fmt(fishData?.hitCount ?? 0)} 处)`, `${fmt(fishData?.hitCount ?? 0)} formulaic hits`)
-                : (ruleOk && toneOk)
-                  ? t('规矩宽松 · 说话自然', 'Balanced · natural tone')
-                  : ruleOk
-                    ? t('规矩宽松 · 语料待补充', 'Rules balanced · tone pending')
-                    : t('说话自然 · 规则待采样', 'Natural tone · rules pending');
-        const ruleFacetState = !ruleKnown ? 'unknown' : ((ruleWarn || toneWarn) ? 'warn' : 'ok');
-
-        const loadFacetVal = hasLiveRt && Number.isFinite(rtData?.windowPct)
-          ? t(`窗占 ${rtData.windowPct}% · ${activeLevelLabel || '适中'}`, `${rtData.windowPct}% window · ${activeLevelLabel || 'Moderate'}`)
-          : Number.isFinite(activeTokens)
-            ? t(`约 ${fmt(activeTokens)} tok · ${activeLevelLabel || '适中'}`, `~${fmt(activeTokens)} tok · ${activeLevelLabel || 'Moderate'}`)
-            : t('暂无体量估算', 'No estimate');
-        const loadFacetState = !Number.isFinite(activeTokens) ? 'unknown' : (loadWarn ? 'warn' : 'ok');
+        const heartFacetVal = [
+          flagged(mood) ? t('均值偏低', 'Low mean') : checked(mood) ? t('均值未偏低', 'Mean above alert level') : t('情绪待采样', 'Mood pending'),
+          flagged(distress) ? t('笔记有线索', 'Note matches') : checked(distress) ? t('笔记未命中', 'No note hits') : t('笔记待补充', 'Notes pending'),
+        ].join(' · ');
+        const heartFacetState = heartWarn ? 'warn' : checked(mood) && checked(distress) ? 'ok' : 'unknown';
+        const hits = Number.isFinite(fishData?.hitCount) ? fishData.hitCount : null;
+        const ruleFacetVal = [
+          ruleWarn ? t('约束偏多', 'Many constraints') : checked(rules) ? t('约束未超线', 'Within rule limit') : t('规则待采样', 'Rules pending'),
+          !checked(fishData) ? t('语料待补充', 'Speech pending') : hits === 0 ? t('套话未命中', 'No phrase hits')
+            : hits !== null ? t(`表达命中 ${fmt(hits)} 处`, `${fmt(hits)} phrase hits`) : t('见语料抽查', 'See sample'),
+        ].join(' · ');
+        const ruleFacetState = ruleWarn || toneWarn ? 'warn' : checked(rules) && checked(fishData) ? 'ok' : 'unknown';
+        const loadFacetVal = loadKnown
+          ? t(`窗占 ${rtData.windowPct}% · ${activeLevelLabel}`, `${rtData.windowPct}% window · ${activeLevelLabel}`)
+          : hasLiveRt && Number.isFinite(activeTokens)
+            ? t(`约 ${fmt(activeTokens)} tok · 窗口未知`, `~${fmt(activeTokens)} tok · window unknown`)
+            : t('运行提示词待采样', 'Live prompts pending');
+        const loadFacetState = !loadKnown ? 'unknown' : loadWarn ? 'warn' : 'ok';
 
         return {
           tone,
@@ -245,6 +182,7 @@ export function makeMentalCheckupPanel() {
             ctx.invoke('mentalStatus', []),
           ]);
           if (ov?.ok) {
+            consent = false;
             overview = ov;
             applyUiPrefs(overview.uiPrefs);
           }
@@ -287,6 +225,7 @@ export function makeMentalCheckupPanel() {
       async function runDeepScan() {
         const ids = [...(selectedIds ?? [])];
         if (!ids.length || !consent || busy) return;
+        consent = false;
         busy = true; notice = ''; copiedPack = ''; recommendPack = false; paint();
         try {
           const res = await ctx.invoke('mentalDeepScan', [{ selectedIds: ids, accepted: true, language: zh ? 'zh' : 'en' }]);
@@ -296,7 +235,7 @@ export function makeMentalCheckupPanel() {
             return;
           }
           status = { ok: true, busy: false, lastResult: res };
-          setNotice(t('单次隔离深读完成；所有原话与结论已自动脱敏且不写入任何记忆。', 'Isolated wellbeing review completed safely with redaction and zero disk persistence.'), 'plain');
+          setNotice(t('深读已完成，分享前请核对原句和隐私信息。', 'Review complete. Check excerpts and private details before sharing.'), 'plain');
         } catch {
           recommendPack = true;
           setNotice(t('深度排查未能完成，可点击「一键复制无打扰排查包」交给外部 AI。', 'Deep review failed; you can copy the review pack instead.'), 'warn');
@@ -319,15 +258,17 @@ export function makeMentalCheckupPanel() {
         const cap = overview.deepCapability ?? {};
         const last = status?.lastResult?.ok ? status.lastResult : null;
         const scan = last?.result ?? null;
+        const scanDate = last?.generatedAt ? new Date(last.generatedAt) : null;
+        const scanTime = Number.isFinite(scanDate?.getTime())
+          ? scanDate.toLocaleString(zh ? 'zh-CN' : 'en-US', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : t('时间未知', 'Time unknown');
+        const previousReview = t(`上次深读 · ${scanTime}`, `Last review · ${scanTime}`);
         const hasRt = Boolean(rt.available && Array.isArray(rt.segments) && rt.segments.length);
         const activeTokens = hasRt ? rt.totalEstTokens : weight.totalEstTokens;
-        const activeLevel = hasRt ? rt.level : weight.level;
-        const uiPrefs = overview.uiPrefs && typeof overview.uiPrefs === 'object' ? overview.uiPrefs : {};
-        const heavyPromptPct = Number(uiPrefs.heavyPromptPct);
-        const loadWarn = activeLevel === 'heavy' || activeLevel === 'high' || (Number.isFinite(rt.windowPct) && Number.isFinite(heavyPromptPct) && rt.windowPct >= heavyPromptPct);
-        const activeLevelLabel = (hasRt ? rt.levelLabel : weight.levelLabel) || (loadWarn ? t('偏高', 'High') : '');
+        const loadKnown = hasRt && Number.isFinite(rt.windowPct) && ['light', 'moderate', 'heavy', 'high'].includes(rt.level);
+        const loadWarn = loadKnown && (rt.level === 'heavy' || rt.level === 'high');
+        const activeLevelLabel = loadKnown ? rt.levelLabel : hasRt ? t('窗口未知', 'Window unknown') : t('仅静态估算', 'Static estimate only');
         const name = overview.companionName || 'Coo';
-        const hasMoodData = Number(rhythm.moodRecords ?? 0) > 0;
 
         // 1. 第一层：通栏舒展心理健康总览舞台（融合 1.3.0 通栏呼吸感 + 1.4.x 三维状态药丸，不设机械分数环）
         const qa = overview.wellbeingQa;
@@ -336,12 +277,11 @@ export function makeMentalCheckupPanel() {
           qaData: qa,
           fishData: fb,
           rtData: rt,
-          scanData: scan,
           activeTokens,
-          activeLevel,
+          loadKnown,
+          loadWarn,
           activeLevelLabel,
           hasLiveRt: hasRt,
-          nameText: name,
         });
 
         const stageToneCls = summary.tone === 'warm'
@@ -363,7 +303,10 @@ export function makeMentalCheckupPanel() {
         eyebrow.append(document.createTextNode(`• ${t(`${name} · 心理健康简报`, `${name} · Wellbeing overview`)}`));
         if (summary.pillText) eyebrow.append(make('span', `sc-mental-pill sc-mental-pill-${summary.pillTone}`, summary.pillText));
         stageCopy.append(eyebrow, make('h2', '', summary.stateWord), make('p', 'sc-mental-stage-desc', summary.lead));
-        if (scan?.summary) stageCopy.append(make('p', 'sc-mental-hero-scan-note', scan.summary));
+        if (scan?.headline || scan?.summary) {
+          const previous = [scan.headline, scan.summary].filter(Boolean).join(' · ');
+          stageCopy.append(make('p', 'sc-mental-hero-scan-note', `${previousReview} · ${previous}`));
+        }
         stageLeft.append(orb, stageCopy);
 
         const heroActions = make('div', 'sc-mental-stage-actions');
@@ -397,7 +340,7 @@ export function makeMentalCheckupPanel() {
         heroMeta.textContent = [
           t(`近记 ${fmt(rhythm.notesActive ?? 0)} 篇`, `${fmt(rhythm.notesActive ?? 0)} notes`),
           t(`情绪 ${fmt(rhythm.moodRecords ?? 0)} 条`, `${fmt(rhythm.moodRecords ?? 0)} mood`),
-          scan ? t('含深度排查摘要（调用已配置模型，消耗少量 Token）', 'Deep review included (configured model API; uses a small number of tokens)') : t('本地初筛（0 Token 本地只读）', 'Local screening (0 tokens; local read-only)'),
+          scan ? t('含上次深读摘要，查看不调用模型', 'Previous review shown without a new model call') : t('本地初筛（0 Token 本地只读）', 'Local screening (0 tokens; local read-only)'),
         ].join(' · ');
         stageStats.append(heroMeta);
 
@@ -410,10 +353,11 @@ export function makeMentalCheckupPanel() {
         if (qa?.items?.length) {
           const qaWrap = make('section', 'sc-qa-wrap');
           const qaHead = make('header', 'sc-qa-head');
-          const qaStatus = ['bad', 'warn', 'ok', 'unknown'].find((v) => qa.items.some((item) => item.status === v)) ?? 'unknown';
+          const qaStatus = ['bad', 'warn'].find((v) => qa.items.some((item) => item.status === v))
+            ?? (['rules', 'distress', 'mood', 'consistency'].every((id) => qa.items.some((x) => x.id === id && x.status === 'ok')) ? 'ok' : 'unknown');
           const qaDot = make('span', `sc-qa-dot sc-qa-dot-${qaStatus}`);
           qaDot.setAttribute('role', 'img');
-          qaDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[qaStatus] ?? '待确认', qaStatus));
+          qaDot.setAttribute('aria-label', qaLabel(qaStatus));
           qaHead.append(make('h3', 'sc-qa-title', t('心理健康 · 4 问快诊', 'Wellbeing · Four quick questions')), qaDot);
           qaWrap.append(qaHead);
           if (qa.headline) qaWrap.append(make('p', 'sc-qa-headline', qa.headline));
@@ -423,17 +367,78 @@ export function makeMentalCheckupPanel() {
             const st = ['ok', 'warn', 'bad'].includes(item.status) ? item.status : 'unknown';
             const dot = make('span', `sc-qa-dot sc-qa-dot-${st}`);
             dot.setAttribute('role', 'img');
-            dot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[st], st));
+            dot.setAttribute('aria-label', qaLabel(st));
             const copy = make('div', 'sc-qa-copy sc-mental-qa-copy');
             copy.append(
               make('span', 'sc-qa-question', item.question ?? ''),
               make('p', 'sc-qa-answer sc-mental-qa-answer', item.answer ?? ''),
               make('p', 'sc-qa-detail', item.detail ?? ''),
             );
+            if (Array.isArray(item.sparkPoints) && item.sparkPoints.length >= 2) {
+              const svgNs = 'http://www.w3.org/2000/svg';
+              const spark = document.createElementNS(svgNs, 'svg');
+              spark.setAttribute('viewBox', '0 0 140 28');
+              spark.setAttribute('class', 'sc-mental-spark');
+              spark.setAttribute('aria-hidden', 'true');
+              const pts = item.sparkPoints;
+              const min = Math.min(-0.5, ...pts), max = Math.max(0.5, ...pts), span = Math.max(0.2, max - min);
+              const coords = pts.map((v, idx) => {
+                const x = (idx / (pts.length - 1)) * 132 + 4;
+                const y = 24 - ((v - min) / span) * 20;
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+              });
+              const poly = document.createElementNS(svgNs, 'polyline');
+              poly.setAttribute('fill', 'none');
+              poly.setAttribute('stroke', 'currentColor');
+              poly.setAttribute('stroke-width', '2');
+              poly.setAttribute('stroke-linecap', 'round');
+              poly.setAttribute('stroke-linejoin', 'round');
+              poly.setAttribute('points', coords.join(' '));
+              spark.append(poly);
+              const last = coords[coords.length - 1].split(',');
+              const endDot = document.createElementNS(svgNs, 'circle');
+              endDot.setAttribute('cx', last[0]); endDot.setAttribute('cy', last[1]); endDot.setAttribute('r', '2.8');
+              endDot.setAttribute('fill', 'currentColor');
+              spark.append(endDot);
+              copy.append(spark);
+            }
             if (Array.isArray(item.snippets) && item.snippets.length) {
               const inline = make('details', 'sc-qa-inline-drawer');
               inline.append(make('summary', '', t(`查看建议与明细（${item.snippets.length} 处） ▾`, `View tips & matches (${item.snippets.length}) ▾`)));
               if (item.tip) inline.append(make('p', 'sc-mental-qa-tip', item.tip));
+              if (item.id === 'rules') {
+                // Rule matches can come from private memory blocks. Export only the generated summary.
+                const prompt = [
+                  t('请根据以下体检摘要，建议如何精简桌宠规则，保留原有性格和必要边界。', 'Suggest how to simplify the companion’s rules while preserving its personality and boundaries.'),
+                  item.detail, item.answer, item.tip,
+                  t('摘要未附原文。请先给出改写示例，需要具体规则时再问我。', 'No excerpts are included. Give an example first and ask me for specific rules if needed.'),
+                ].filter(Boolean).join('\n');
+                const label = t('复制精简建议给 AI', 'Copy slim-down prompt for AI');
+                const copyRuleBtn = make('button', 'sc-deep-button sc-mental-copy-rules', label);
+                copyRuleBtn.type = 'button';
+                const feedback = make('div', 'sc-mental-qa-tip', t('仅复制摘要和建议，不含原文。', 'Copies the summary and advice only, without excerpts.'));
+                feedback.setAttribute('role', 'status');
+                copyRuleBtn.addEventListener('click', async () => {
+                  copyRuleBtn.disabled = true;
+                  const copied = await writeClipboard(prompt);
+                  if (ctx.signal?.aborted) return;
+                  copyRuleBtn.disabled = false;
+                  if (copied) {
+                    copyRuleBtn.textContent = t('已复制 ✓', 'Copied ✓');
+                    feedback.textContent = t('已复制摘要和建议，不含原文。', 'Summary and advice copied without excerpts.');
+                    ctx.timeout(() => { copyRuleBtn.textContent = label; }, 1800);
+                  } else {
+                    copyRuleBtn.textContent = label;
+                    const hint = t('无法写入剪贴板，请手动复制下方摘要。', 'Clipboard unavailable. Select the summary below and copy manually.');
+                    const box = make('textarea', 'sc-mental-copy-box');
+                    box.readOnly = true; box.rows = 5; box.value = prompt;
+                    box.setAttribute('aria-label', t('规则精简建议', 'Rule simplification advice'));
+                    feedback.replaceChildren(document.createTextNode(hint), box);
+                    box.select?.();
+                  }
+                }, { signal: ctx.signal });
+                inline.append(copyRuleBtn, feedback);
+              }
               const sList = make('div', 'sc-qa-inline-list');
               for (const s of item.snippets) {
                 const row = make('div', 'sc-qa-inline-row');
@@ -471,7 +476,7 @@ export function makeMentalCheckupPanel() {
           const fst = ['ok', 'warn', 'bad'].includes(fb.status) ? fb.status : 'unknown';
           const fDot = make('span', `sc-qa-dot sc-qa-dot-${fst}`);
           fDot.setAttribute('role', 'img');
-          fDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[fst], fst));
+          fDot.setAttribute('aria-label', qaLabel(fst));
           const left = make('span', 'sc-mental-fish-left');
           left.append(fDot, make('strong', '', t('说话味道 · 本地鱼八股', 'Speech tone · Formulaic check')));
           const right = make('span', 'sc-mental-fish-right');
@@ -516,15 +521,15 @@ export function makeMentalCheckupPanel() {
         wTitle.append(
           make('h3', '', t('提示词与记忆体量构成', 'Prompt & memory composition')),
           make('p', 'sc-mental-sub', hasRt
-            ? t(`已对齐 ${name} 运行中 ${rt.blockCount} 块完整提示词`, `Aligned with ${name}'s ${rt.blockCount} live prompt blocks`)
-            : t('基于工作区档案估算，看清是谁撑胖了前缀', 'Workspace estimate showing what fills context')),
+            ? t(`按 ${name} 的 ${rt.blockCount} 块运行提示词估算`, `Estimated from ${name}'s ${rt.blockCount} live prompt blocks`)
+            : t('暂缺运行提示词，仅列工作区档案大小。', 'Live prompts unavailable. Showing local file estimates only.')),
         );
         const wScore = make('div', 'sc-mental-score');
         const wScoreTop = make('div', 'sc-mental-score-top');
-        const primaryMetric = hasRt && rt.windowPct !== null ? `${rt.windowPct}%` : `${fmt(activeTokens)} tok`;
-        wScoreTop.append(make('strong', '', primaryMetric), make('span', `sc-deep-badge sc-deep-badge-${loadWarn ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
+        const primaryMetric = loadKnown ? `${rt.windowPct}%` : `${fmt(activeTokens)} tok`;
+        wScoreTop.append(make('strong', '', primaryMetric), make('span', `sc-deep-badge sc-deep-badge-${!loadKnown ? 'muted' : loadWarn ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
         wScore.append(wScoreTop);
-        if (hasRt && rt.contextWindow && rt.windowPct !== null) {
+        if (loadKnown && rt.contextWindow) {
           const winK = `${Math.round(rt.contextWindow / 1000)}k`;
           wScore.append(make('span', 'sc-mental-score-sub', t(`${fmt(activeTokens)} tok · ${rt.blockCount} 块 / ${winK} 窗口`, `${fmt(activeTokens)} tok · ${rt.blockCount} blocks / ${winK} window`)));
           const wTrack = make('div', 'sc-mental-win-track');
@@ -642,7 +647,7 @@ export function makeMentalCheckupPanel() {
         const scTop = make('div', 'sc-mental-scan-top');
         const scTitle = make('div');
         scTitle.append(make('h3', '', t('无打扰深层心理与提示词排查', 'Non-intrusive wellbeing & prompt review')),
-          make('p', 'sc-mental-sub', t('本地初筛为 0 Token 本地只读；深度排查会调用已配置的 AI 模型 API，消耗少量 Token。复制排查包本身零消耗，发送给外部 AI 后按对应服务计费；密钥和手机号会自动抹掉，绝不写入持久记忆。', 'Local screening is local read-only and uses 0 tokens. Deep review calls the configured AI model API and uses a small number of tokens. Copying a review pack costs 0 tokens; sending it to an external AI is billed by that service. Secrets are automatically redacted; no persistent memory is written.')));
+          make('p', 'sc-mental-sub', t('本地初筛与复制排查包不消耗 Token。深读会把所选材料发送给当前模型，可能计费。扩展会尝试遮盖常见密钥和联系方式，分享前请复核。', 'Local screening and copying use 0 tokens. Deep review sends selected materials to the configured model and may incur charges. Check for private content before sharing.')));
         let selCount = 0, selChars = 0, selTok = 0;
         for (const f of files) {
           if (selectedIds?.has(f.id) && f.exists) { selCount += 1; selChars += f.chars; selTok += f.estTokens; }
@@ -654,7 +659,7 @@ export function makeMentalCheckupPanel() {
         btnCopy.disabled = busy || selCount === 0;
         btnCopy.addEventListener('click', () => void runBuildPack(), { signal: ctx.signal });
 
-        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('深度排查（调用已配置模型，消耗少量 Token）', 'Deep review (configured model API; uses a small number of tokens)'));
+        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('深度排查（调用模型，可能计费）', 'Deep review (may incur charges)'));
         btnDeep.type = 'button';
         btnDeep.disabled = busy || !cap.ready || !consent || selCount === 0;
         btnDeep.addEventListener('click', () => void runDeepScan(), { signal: ctx.signal });
@@ -669,12 +674,12 @@ export function makeMentalCheckupPanel() {
           [
             '1',
             t('点右上按钮一键打包（0 消耗）', 'Copy the redacted review pack'),
-            t('复制排查提问词、人设规则与近期手账本身不消耗 Token；也可勾选下方确认框进行深度排查，调用已配置的 AI 模型 API，消耗少量 Token。', 'Copying audit instructions plus redacted rules and notes uses 0 tokens. You can also enable the checkbox below for deep review via the configured AI model API, which uses a small number of tokens.'),
+            t('核对勾选的材料。复制只生成文本，深读会调用模型并消耗 Token。', 'Review the selected materials. Copying creates text locally. Deep review uses model tokens.'),
           ],
           [
             '2',
             t('切到外部 AI 开新对话粘贴', 'Paste in an external AI new chat'),
-            t(`打开网页版 DeepSeek、豆包、Kimi 或 ChatGPT 新建对话，直接粘贴发送即可（别发进和 ${name} 的日常主对话，以免污染记忆）。`, `Open a fresh chat in ChatGPT, Claude, or DeepSeek and paste directly (do not paste inside ${name}'s main chat).`),
+            t('如需外部排查，请先检查隐私信息，再在独立对话中发送。外部服务可能计费。', 'Check the pack for private information before sharing it in a separate chat. External services may charge.'),
           ],
           [
             '3',
@@ -691,16 +696,22 @@ export function makeMentalCheckupPanel() {
         }
         scanCard.append(guide);
 
+        let consentCheck;
+        if (cap.openCodeGo) {
+          scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', t(
+            '已识别 OpenCode Go 地址，未验证订阅权限或额度。官方说明面向典型编程助手流量，心理深读是否适用尚未确认。确认规则前不要发起真实请求。开启余额支付后，超额可能扣费。',
+            'OpenCode Go endpoint detected. Subscription access and quota are unverified. Go is intended for typical coding-agent traffic. Check whether wellbeing reviews are allowed before sending a request. If Use balance is enabled, requests beyond your quota may incur charges.')));
+        }
         if (!cap.ready) {
           const reason = cap.blockers?.[0] ? errLabel(cap.blockers[0]) : t('当前配置不支持隔离直连，请使用「一键复制排查包」（零消耗）。', 'Isolated scan unavailable for current provider; use Copy Review Pack (0 tokens).');
           scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', reason));
         } else {
           const consentLabel = make('label', 'sc-deep-consent');
-          const consentCheck = make('input'); consentCheck.type = 'checkbox';
+          consentCheck = make('input'); consentCheck.type = 'checkbox';
           consentCheck.checked = consent;
           consentCheck.disabled = busy;
           consentCheck.addEventListener('change', () => { consent = consentCheck.checked; updateSelection(); }, { signal: ctx.signal });
-          consentLabel.append(consentCheck, make('span', '', t('确认将所选材料的脱敏文本作为单次独立请求发给当前模型（绝不落盘；复制排查包零消耗）。', 'Confirm sending redacted items as a single isolated request (never saved to disk; Copy Pack uses 0 tokens).')));
+          consentLabel.append(consentCheck, make('span', '', t('确认将所选材料经自动脱敏后发送给当前模型一次，可能产生费用。', 'Send the selected materials once after automatic redaction. Charges may apply.')));
           scanCard.append(consentLabel);
         }
 
@@ -731,6 +742,8 @@ export function makeMentalCheckupPanel() {
           input.addEventListener('change', () => {
             if (!selectedIds) selectedIds = new Set();
             input.checked ? selectedIds.add(f.id) : selectedIds.delete(f.id);
+            consent = false;
+            if (consentCheck) consentCheck.checked = false;
             updateSelection();
           }, { signal: ctx.signal });
           const copy = make('div', 'sc-mental-file-info');
@@ -754,11 +767,12 @@ export function makeMentalCheckupPanel() {
         if (scan) {
           const repCard = make('section', 'sc-deep-card sc-mental-report-card');
           const moodBadgeMap = {
-            healthy: ['ok', t('状态舒展', 'Comfortable')],
+            healthy: ['ok', t('上次未提示异常', 'No prior alert')],
+            unknown: ['muted', t('上次未评级', 'Prior review unrated')],
             attention: ['warn', t('建议留意', 'Worth noting')],
             concern: ['bad', t('建议多关心', 'Needs attention')],
           };
-          const [repTone, repBadge] = moodBadgeMap[scan.moodLevel] ?? moodBadgeMap.attention;
+          const [repTone, repBadge] = Object.hasOwn(moodBadgeMap, scan.moodLevel) ? moodBadgeMap[scan.moodLevel] : moodBadgeMap.unknown;
           const rHead = make('div', 'sc-mental-rep-head');
           const rHeadLeft = make('div', 'sc-mental-rep-title-wrap');
           const rTopLine = make('div', 'sc-mental-rep-topline');
@@ -766,15 +780,15 @@ export function makeMentalCheckupPanel() {
             make('span', `sc-mental-pill sc-mental-pill-${repTone}`, repBadge),
             make('h3', '', scan.headline || t('最近一次深层排查体检单', 'Latest wellbeing review report')),
           );
-          const scanTime = last?.generatedAt ? new Date(last.generatedAt).toLocaleTimeString(zh ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' }) : '';
-          const tokInfo = Number.isFinite(last?.usage?.inputTokens)
-            ? `${fmt(last.usage.inputTokens)} / ${fmt(last.usage.outputTokens ?? 0)} tok`
-            : '';
+          const reported = (n) => Number.isSafeInteger(n) && n >= 0 ? fmt(n) : t('未知', 'Unknown');
+          const input = reported(last.usage?.inputTokens);
+          const output = reported(last.usage?.outputTokens);
+          const tokInfo = t(`输入 ${input} · 输出 ${output} tok`, `Input ${input} · Output ${output} tok`);
           const metaParts = [
+            previousReview,
             last?.scannedFiles ? t(`已扫 ${fmt(last.scannedFiles)} 份材料`, `${fmt(last.scannedFiles)} items scanned`) : '',
             tokInfo,
-            scanTime ? t(`生成于 ${scanTime}`, `at ${scanTime}`) : '',
-            t('零落盘隔离生成', 'In-memory only'),
+            t('插件仅在内存中保留结果', 'The extension keeps the result in memory'),
           ].filter(Boolean);
           rHeadLeft.append(rTopLine, make('div', 'sc-mental-rep-meta', metaParts.join(' · ')));
 
@@ -783,6 +797,7 @@ export function makeMentalCheckupPanel() {
           copyRepBtn.addEventListener('click', async () => {
             const lines = [
               `# ${t('深层心理与提示词体检单', 'Wellbeing & Prompt Deep Review')} [${repBadge}]`,
+              previousReview,
               scan.headline ? `> ${scan.headline}` : '',
               scan.summary || '',
               '',

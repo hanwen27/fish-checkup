@@ -34,8 +34,26 @@ test('buildExtensionDiagnosis flags multiple enabled memory plugins, high tool f
   assert.equal(diag.conflicts[0].code, 'multiple-memory-plugins');
   assert.equal(diag.warnings.length, 2);
   assert.equal(diag.failingPlugins[0].rate, 40);
-  assert.match(diag.summaryZh, /2 个记忆相关扩展/);
-  assert.match(diag.summaryEn, /2 memory extensions enabled/);
+  assert.match(diag.summaryZh, /2 个主记忆相关扩展/);
+  assert.match(diag.summaryEn, /2 primary memory extensions enabled/);
+});
+
+test('buildExtensionDiagnosis treats primary memory + archive/specialized memory as complementary', () => {
+  const diag = buildExtensionDiagnosis({
+    inventory: {
+      status: 'ready',
+      rows: [
+        { id: 'coo-memory', name: 'coo-memory', label: '星潮心海', description: '主长期记忆库', enabled: true },
+        { id: 'coo-daily-archive', name: 'coo-daily-archive', label: '日常全量档案', description: '按天存聊天原文的附属记忆', enabled: true },
+        { id: 'watch-memory', name: 'watch-memory', label: '看视频记忆', description: '看番/电影剧集卡记忆', enabled: true },
+      ],
+    },
+    activity: { state: 'ready', rows: [] },
+    dynamicExtensions: ['coo-daily-archive'],
+  });
+  assert.equal(diag.status, 'ok');
+  assert.equal(diag.conflicts.length, 0);
+  assert.match(diag.summaryZh, /1 个主记忆与 2 个归档\/专项记忆/);
 });
 
 test('buildExtensionDiagnosis returns ok when single memory plugin and healthy tools', () => {
@@ -73,12 +91,12 @@ test('agentDiagnosticPack outputs redacted zh/en diagnostic pack and webui wires
   };
   const zhPack = agentDiagnosticPack(sampleReport, { context: { configured: 128000, modelWindow: 256000, p90Input: 82000 } }, null, 'zh');
   assert.match(zhPack, /外部 AI 问诊诊断包/);
-  assert.match(zhPack, /2 个记忆相关扩展/);
+  assert.match(zhPack, /2 个主记忆相关扩展/);
   assert.match(zhPack, /128000 \/ 256000 \/ 82000/);
 
   const enPack = agentDiagnosticPack(sampleReport, null, null, 'en');
   assert.match(enPack, /Redacted Diagnostic Pack for AI/);
-  assert.match(enPack, /2 memory extensions enabled/);
+  assert.match(enPack, /2 primary memory extensions enabled/);
 
   const ui = readFileSync(new URL('../dist/webui.js', import.meta.url), 'utf8');
   assert.match(ui, /copyAgentPack/);

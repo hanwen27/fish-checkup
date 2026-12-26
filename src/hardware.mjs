@@ -10,7 +10,7 @@
  */
 
 import { calibrate, apdex, CREDIT, checksScore, mark, CALIBRATION_VERSION } from './scale.mjs';
-import { modelCallRecords } from './usage-metrics.mjs';
+import { modelCallRecords, MIN_USAGE_SAMPLE as MIN_SAMPLE } from './usage-metrics.mjs';
 
 /**
  * 分数 → 状态。
@@ -53,8 +53,6 @@ export function dayKeyOf(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-const MIN_SAMPLE = 50;
-
 /** 一天之内至少这么多条，才给那天算一个点；不够就留 null（图上断线，不假装）。 */
 const MIN_DAY_SAMPLE = 5;
 
@@ -69,11 +67,19 @@ const MIN_DAY_SAMPLE = 5;
  * 这里改成「最近 3 个点 vs 更早所有点的中位数」：中位数抗单日异常，
  * 最近点用均值是为了让「昨天刚坏」能被看见。点数不足 4 个就明说没得比。
  */
-function dailySeries(recs, bucketFn, scoreFn) {
+function usageCalendar(timezone) {
+  if (!timezone) return dayKeyOf;
+  let date;
+  try { date = new Intl.DateTimeFormat('sv-SE', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }); }
+  catch { return ts => new Date(ts).toISOString().slice(0, 10); }
+  return ts => date.format(ts);
+}
+
+function dailySeries(recs, bucketFn, scoreFn, calendar) {
   const perDay = new Map();
   for (const r of recs) {
     if (!Number.isFinite(new Date(r.ts).getTime())) continue;
-    const day = dayKeyOf(r.ts);
+    const day = calendar(r.ts);
     const list = perDay.get(day) ?? [];
     list.push(r);
     perDay.set(day, list);
@@ -141,14 +147,26 @@ export function stability(usage) {
   const excluded = all.length - recs.length;
   const nonAborted = recs.filter((r) => r.outcome !== 'aborted');
   const aborted = recs.length - nonAborted.length;
+  const http = new Map();
+  for (const r of nonAborted) {
+    if (r.outcome === 'failed' && Number.isInteger(r.status) && r.status >= 400 && r.status <= 599) {
+      http.set(r.status, (http.get(r.status) ?? 0) + 1);
+    }
+  }
+  const httpErrors = [...http].sort(([a, n], [b, m]) => m - n || a - b)
+    .slice(0, 8).map(([code, count]) => `${code} × ${count}`).join(' · ');
+  const httpEvidence = httpErrors ? [{ label: '失败请求的 HTTP 状态', value: httpErrors,
+    hint: '只列主会话失败记录中最常见的 8 种错误码。401/403 可检查授权，429 可检查限流或额度，5xx 可检查上游服务。' }] : [];
   const abortedEvidence = { label: '主动/中途打断', value: String(aborted), hint: '你自己停掉或中途打断的对话，不算报错，已单独列出' };
   if (!usage?.ok || nonAborted.length < MIN_SAMPLE) {
     return dim('stability', '稳定性', 0.22, {
       state: 'unknown',
+      httpErrors,
       score: null,
       headline: recs.length === 0 ? '还没有用量记录，没法判断稳不稳。' : `只有 ${nonAborted.length} 次有效调用，样本不足，另有 ${aborted} 条打断未计入，先不下结论。`,
       evidence: [
         { label: '样本条数', value: String(nonAborted.length), hint: `门槛 ${MIN_SAMPLE} 条` },
+        ...httpEvidence,
         abortedEvidence,
         { label: '排除记录', value: String(excluded), hint: '诊断、非主会话及已丢弃响应不计入模型稳定性' },
         { label: '数据文件', value: usage?.path ?? '—', hint: usage?.reason ?? '' },
@@ -161,12 +179,15 @@ export function stability(usage) {
   let failed = 0;
   let completed = 0;
   const perDay = new Map();
+  const calendar = usageCalendar(usage.timezone);
   for (const r of nonAborted) {
-    const day = dayKeyOf(r.ts);
+    if (r.outcome === 'completed') completed += 1;
+    else failed += 1;
+    if (!Number.isFinite(new Date(r.ts).getTime())) continue;
+    const day = calendar(r.ts);
     const slot = perDay.get(day) ?? { n: 0, bad: 0 };
     slot.n += 1;
-    if (r.outcome === 'completed') completed += 1;
-    else { failed += 1; slot.bad += 1; }
+    if (r.outcome === 'failed') slot.bad += 1;
     perDay.set(day, slot);
   }
   // 逐日失败率：能从「某几天集中坏」和「持续坏」里分辨出来——这两种该看的地方不一样。
@@ -188,11 +209,12 @@ export function stability(usage) {
       }
       return bad / list.length;
     },
-    dayScore,
+    dayScore, calendar,
   );
   const apdexRate = apdex(nonAborted.map((r) => (r.outcome === 'completed' ? 1 : 99)));
   return dim('stability', '稳定性', 0.22, {
-    state: grade(score),
+    httpErrors,
+    state: rate > 0.10 && grade(score) === 'ok' ? 'warn' : grade(score),
     score: round1(score),
     series,
     delta,
@@ -209,6 +231,7 @@ export function stability(usage) {
       { label: '排除记录', value: String(excluded), hint: '诊断、非主会话及已丢弃响应' },
       { label: '成功', value: String(completed) },
       { label: '失败', value: String(failed) },
+      ...httpEvidence,
       abortedEvidence,
       { label: '失败率', value: pct(rate) },
       ...(Number.isFinite(apdexRate) ? [{ label: '体感达成度（调用体验有多顺）', value: `${round1(apdexRate)} / 100`, hint: '成功算满意，真实失败算不满意；主动或中途打断不计入 Apdex（响应满意度指标）' }] : []),
@@ -274,7 +297,7 @@ export function latency(usage) {
   const { series, delta, comparison } = dailySeries(
     recs,
     (list) => percentile(list.map((r) => r.elapsedMs), 0.95) / 1000,
-    dayScore,
+    dayScore, usageCalendar(usage.timezone),
   );
   // Apdex 口径的体感：10 秒内算满意，40 秒内算勉强（业界惯例容忍线取 4 倍）。
   const apdexScore = apdex(recs.map((r) => r.elapsedMs / 1000), { satisfied: 10, tolerance: 4 });
@@ -339,20 +362,27 @@ function cacheScore(ratio, changes, count) {
 }
 
 export function cacheHealth(usage, opts = {}) {
-  const dynamicExtensions = Array.isArray(opts.dynamicExtensions)
-    ? opts.dynamicExtensions.filter((name) => typeof name === 'string')
+  const names = opts.enabledExtensions ?? opts.dynamicExtensions;
+  const enabledExtensions = Array.isArray(names)
+    ? names.filter((name) => typeof name === 'string')
       .map((name) => name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim().slice(0, 80))
       .filter(Boolean).slice(0, 6) : [];
   const tokenRecords = (usage?.records ?? []).filter((r) => Number.isFinite(r.input) && r.input > 0);
-  const recs = tokenRecords.filter((r) => Number.isFinite(r.cachedInput));
+  const recs = tokenRecords.filter((r) => !r.estimated && Number.isFinite(r.cachedInput));
+  const estimated = tokenRecords.filter((r) => r.estimated).length;
+  const exclusions = [
+    { label: '未上报缓存样本', value: String(tokenRecords.length - recs.length - estimated) },
+    ...(estimated ? [{ label: '排除估算记录', value: String(estimated), hint: '估算值不用于计算命中率' }] : []),
+  ];
   if (!usage?.ok || recs.length < MIN_SAMPLE) {
     return dim('cache', '缓存与成本', 0.18, {
       state: 'unknown',
       score: null,
-      headline: tokenRecords.length > 0 && recs.length === 0 ? '服务方没有上报缓存用量，暂时算不出命中率。' : `只有 ${recs.length} 条上报缓存用量的记录，样本太少。`,
+      headline: estimated > 0 && !recs.length ? '输入量含估算值，没有可配对的缓存实测数据，命中率未知。'
+        : tokenRecords.length > 0 && recs.length === 0 ? '服务方没有上报缓存用量，暂时算不出命中率。' : `只有 ${recs.length} 条上报缓存用量的记录，样本太少。`,
       evidence: [
         { label: '已上报缓存样本', value: String(recs.length), hint: `门槛 ${MIN_SAMPLE} 条` },
-        { label: '未上报缓存样本', value: String(tokenRecords.length - recs.length) },
+        ...exclusions,
       ],
       formula: '加权命中率 = Σ缓存命中 / Σ输入 token；85% 以上原始满分，60→85% 线性降到 68，再经量表曲线映射。前缀变化仅作观察，不额外扣分。',
       meaning: '缓存用量不足时不推断命中率；前缀变化仅作观察参考。',
@@ -382,10 +412,12 @@ export function cacheHealth(usage, opts = {}) {
       const dailyScore = cacheScore(dailyRatio, prefixChanges(list), list.length);
       return dailyScore?.score ?? NaN;
     },
-    (v) => calibrate(v),
+    (v) => calibrate(v), usageCalendar(usage.timezone),
   );
   return dim('cache', '缓存与成本', 0.18, {
     state: grade(score),
+    cacheRate: ratio,
+    prefixChanges: changes,
     score: round1(score),
     series,
     delta,
@@ -393,18 +425,18 @@ export function cacheHealth(usage, opts = {}) {
     headline:
       ratio >= 0.85 ? `缓存命中 ${pct(ratio)}，大部分上下文已复用。`
           : ratio >= 0.60 ? `缓存命中 ${pct(ratio)}，大半上下文复用上了，还有空间。`
-            : `缓存命中 ${pct(ratio)}，输入费用会偏高。`,
+            : `缓存命中 ${pct(ratio)}，复用比例偏低。实际费用取决于计价方式。`,
     evidence: [
       { label: '样本条数', value: String(recs.length) },
       { label: '输入 token 合计', value: String(prompt) },
       { label: '其中命中缓存', value: String(hit) },
       { label: '加权命中率', value: pct(ratio) },
-      { label: '未上报缓存样本', value: String(tokenRecords.length - recs.length) },
+      ...exclusions,
       { label: '前缀哈希变化', value: `${changes} 次`, hint: `仅作观察参考（${round1(changeRate)} 次 / 千条），不额外扣分` },
-      ...(dynamicExtensions.length ? [{ label: '已启用的其他扩展', value: dynamicExtensions.join('、'), hint: '仅展示宿主提供的扩展名，不推断扩展是否注入前缀' }] : []),
+      ...(enabledExtensions.length ? [{ label: '已启用的其他扩展', value: enabledExtensions.join('、'), hint: '仅展示宿主提供的扩展名，不推断扩展是否注入前缀' }] : []),
     ],
     formula: '加权命中率 = Σ缓存命中 / Σ输入 token；85% 以上原始满分，60→85% 线性降到 68。原始分再按缺口曲线映射成展示分。前缀变化仅作观察参考，不额外扣分。',
-    meaning: `命中率高说明大部分上下文不用重算，85% 就算很好了。${ratio < 0.60 && (dynamicExtensions.length >= 2 || changeRate >= 3) ? '多个扩展实时刷新开头内容可能导致缓存反复失效，这是正常现象，并非配置出错（若想省费可酌情减少实时前缀注入类扩展）。' : ''}`,
+    meaning: `命中率高说明大部分上下文不用重算，85% 就算很好了。${ratio < 0.60 && changes > 0 ? '观察到请求前缀变化，可能影响复用。仅凭扩展清单无法确认变化来源。' : ''}`,
   });
 }
 
@@ -539,16 +571,31 @@ export function handoffHealth(handoffs) {
     });
   }
   const gaps = [];
+  let sameStamp = 0, burst = false, previousShort = false;
+  const isBackup = file => /(?:^|[-_ ])(?:backup|bak|copy|备份|副本)(?=[-_ .(]|$)/iu.test(file.name ?? '');
+  const eventSource = file => ['filename-utc', 'filename-local'].includes(file.timeSource);
   for (let i = 1; i < files.length; i += 1) {
     const prior = files[i - 1];
     const current = files[i];
-    if (prior.timeSource === 'mtime' || current.timeSource === 'mtime') continue;
-    const g = (current.ts - prior.ts) / 60000;
-    if (Number.isFinite(g) && g > 0) gaps.push(g);
+    const gap = (current.ts - prior.ts) / 60000;
+    // An equal recorded minute can represent multiple handoffs, but also a copied file.
+    const tiedEvent = gap === 0 && eventSource(prior) && current.timeSource === prior.timeSource
+      && prior.sha1 && current.sha1 && prior.sha1 !== current.sha1 && !isBackup(prior) && !isBackup(current);
+    if (prior.timeSource === 'mtime' || current.timeSource === 'mtime'
+      || !Number.isFinite(prior.ts) || !Number.isFinite(current.ts) || !(gap > 0 || tiedEvent)) {
+      previousShort = false;
+      continue;
+    }
+    if (tiedEvent) sameStamp++;
+    gaps.push(gap);
+    if (previousShort && gap < 3) burst = true;
+    previousShort = gap < 3;
   }
   const unavailable = files.length - 1 - gaps.length;
   const enoughTiming = gaps.length >= 2;
-  const timingHint = `可核验 ${gaps.length}/${files.length - 1} 段${unavailable ? '，同一时间戳和仅有文件修改时间的间隔未计入' : ''}。`;
+  const timingHint = `可核验 ${gaps.length}/${files.length - 1} 段`
+    + (sameStamp ? `，其中 ${sameStamp} 段在同一记录时刻，按短间隔计入` : '')
+    + (unavailable ? '，备份、时间来源不足或无法区分的间隔未计入' : '') + '。';
   const avgGap = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : null;
   const sdGap = gaps.length > 1 ? Math.sqrt(gaps.reduce((a, b) => a + (b - avgGap) ** 2, 0) / (gaps.length - 1)) : null;
   const cv = avgGap && avgGap > 0 && sdGap !== null ? sdGap / avgGap : null;
@@ -570,7 +617,6 @@ export function handoffHealth(handoffs) {
     detail: dupes === 0 ? '没有重复' : `${dupes} 对内容相同`,
   });
   const tooClose = gaps.filter((g) => g < 10).length;
-  const burst = gaps.some((gap, index) => index > 0 && gap < 3 && gaps[index - 1] < 3);
   checks.push({
     name: '间隔不短于 10 分钟',
     state: !enoughTiming ? 'unknown' : tooClose === 0 ? 'ok' : burst || tooClose / gaps.length > 0.35 ? 'bad' : 'near',
@@ -587,7 +633,7 @@ export function handoffHealth(handoffs) {
     timing: { verifiedGaps: gaps.length, unavailable },
     headline: !enoughTiming ? '交接笔记可以检查，可核验的时间太少，暂不给交接分。'
       : full === 2 && checks[2].state === 'near'
-        ? '交接正常，偶有短间隔（短间隔多来自连续对话或刷屏，体量正常、内容不重复，无需处理）。'
+        ? '偶有短间隔，已查笔记体量达标、相邻内容未重复。'
       : full === checks.length
       ? `已核验的 ${gaps.length} 段交接间隔正常。`
       : near === checks.length
@@ -595,12 +641,12 @@ export function handoffHealth(handoffs) {
         : `${checks.length - full} 项没到最佳，其余还好。`,
     evidence: [
       { label: '样本份数', value: String(files.length), hint: `总共存 ${handoffs.total ?? files.length} 份` },
-      { label: '平均间隔', value: avgGap === null ? '—' : handoffGapLabel(avgGap), hint: timingHint },
+      { label: '平均间隔', value: avgGap === null ? '—' : avgGap === 0 ? '同一记录时刻' : handoffGapLabel(avgGap), hint: timingHint },
       { label: '作息节奏参考', value: cv === null ? '—' : `波动系数 ${round1(cv)}`, hint: '交接间隔随作息起伏（白天密、半夜稀），属正常节奏，不扣分' },
       ...checks.map((c) => ({ label: c.name, value: mark(c.state), hint: c.detail })),
     ],
-    formula: '至少 4 份笔记、2 段可核验间隔；跳过相同时间戳和仅有文件修改时间的间隔。三项检查：笔记 ≥200 字节、相邻内容不重复、间隔 ≥10 分钟。偶发短间隔记勉强；连续两段 <3 分钟或短间隔占比 >35% 记未达标。达标 1、勉强 0.6、未达标 0；作息波动不扣分。',
-    formulaEn: 'Requires four notes and two verifiable event-time gaps. Checks note size ≥200 bytes, no neighbouring duplicates and spacing ≥10 minutes. Occasional short gaps are marginal; consecutive gaps <3 minutes or >35% short gaps fail. Credits: 1, 0.6, 0. Gap variation is informational.',
+    formula: '至少 4 份笔记、2 段可核验间隔；同一记录时刻的不同交接算短间隔，排除同刻备份和仅有修改时间的记录。三项检查：笔记 ≥200 字节、相邻内容不重复、间隔 ≥10 分钟。偶发短间隔记勉强；连续两段 <3 分钟或短间隔占比 >35% 记未达标。达标 1、勉强 0.6、未达标 0；作息波动不扣分。',
+    formulaEn: 'Requires four notes and two verifiable event-time gaps. Distinct notes tied at the recorded time count as short gaps. Tied backups and file mtimes are excluded. Checks note size ≥200 bytes, no neighbouring duplicates and spacing ≥10 minutes. Occasional short gaps are marginal; consecutive gaps <3 minutes or >35% short gaps fail. Credits: 1, 0.6, 0. Gap variation is informational.',
     meaning: '作息起伏不扣分。体量正常、内容不重复时，偶发短间隔无需处理；连续密集或大量短间隔值得复查。',
   });
 }
@@ -615,9 +661,10 @@ export function handoffHealth(handoffs) {
 function memoryHeadline(checks) {
   const weak = checks.filter((c) => c.state === 'bad' || c.state === 'near');
   const names = weak.map((c) => c.name).join('、');
+  if (!weak.length) return '已核查项未触发提醒，部分记忆统计缺少样本。';
   const hitBad = weak.some((c) => c.name.includes('命中率'));
   return hitBad
-    ? `${weak.length} 项还能再顺一点，主要卡在检索命中——不是记性差，是取回来的没被用上。`
+    ? `${weak.length} 项值得复核，其中检索返回候选的比例偏低。`
     : `${weak.length} 项还能再顺一点：${names}。`;
 }
 
@@ -670,7 +717,7 @@ export function memoryHealth(memory) {
         ...(memory?.problems ?? []).map((problem) => ({ label: '读取提示', value: problem })),
       ],
       formula: '五项各 20 分：①检索命中率 ≥40% ②平均检索耗时 ≤300ms ③失效条目 ≤5% ④retrieve 与 entries 体积比 ≤3 倍 ⑤长期没被想起来的条目 ≤60%。',
-      meaning: '记忆是她的「想得起来」。命中率低是存了却找不到，体积膨胀是每次检索都在翻一堆账。',
+      meaning: '检索日志可以统计返回候选的比例，缺少日志时无法判断。',
     });
   }
   const checks = [];
@@ -713,9 +760,9 @@ export function memoryHealth(memory) {
     score: round1(score),
     headline: score === null ? '已找到记忆日志，暂时没有足够的有效样本。'
       : full === checks.length
-      ? '记忆存得进、想得起。'
+      ? '五项记忆日志指标均达标，未实际测试写入或召回。'
       : near === checks.length
-        ? '记忆读得动，几项还能调。'
+        ? '五项记忆日志指标均接近提醒线。'
         : memoryHeadline(checks),
     evidence: [
       { label: '条目总数', value: String(e?.total ?? '—'), hint: `近两周新增 ${e?.recent ?? '—'} 条` },
@@ -724,7 +771,7 @@ export function memoryHealth(memory) {
       ...checks.map((c) => ({ label: c.name, value: mark(c.state), hint: c.detail })),
     ],
     formula: '五项分三档计分（达标 1、勉强 0.6、不行 0）：①检索命中率 ≥40% ②平均检索耗时 ≤300ms ③失效条目 ≤5% ④retrieve 与 entries 体积比 ≤3 倍 ⑤长期没被想起来的条目 ≤60%。差一点算「勉强」，不按失败算。',
-    meaning: '记忆是她的「想得起来」。命中率算的是「取回来的有没有被用上」，跟存了多少无关，所以低不代表记性差——更可能是存的和问的对不上，或者检索放得太保守。体积膨胀才是「每次检索都在翻一堆账」。这几项没有「必须满」的道理，够用就行。',
+    meaning: '命中仅表示记录中有返回候选。是否注入、是否正确召回以及模型是否使用，需要分别核对。',
   });
 }
 
@@ -759,11 +806,11 @@ export const HARDWARE_DIMENSIONS = [
  * 跑完六个维度并汇总。只听快照，不碰磁盘。
  * contextWindow 由调用方从 host.modelFacts.contextWindow() 取；取不到传 null。
  */
-export function runHardware(snapshot, { contextWindow = null, dynamicExtensions = [] } = {}) {
+export function runHardware(snapshot, { contextWindow = null, enabledExtensions = [] } = {}) {
   const dims = [
     stability(snapshot?.usage),
     latency(snapshot?.usage),
-    cacheHealth(snapshot?.usage, { dynamicExtensions }),
+    cacheHealth(snapshot?.usage, { enabledExtensions }),
     contextConfig(snapshot?.config, contextWindow),
     handoffHealth(snapshot?.handoffs),
     memoryHealth(snapshot?.memory),

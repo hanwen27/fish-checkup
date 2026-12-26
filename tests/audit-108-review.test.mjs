@@ -267,6 +267,7 @@ test('Cache health does not double-penalize prefix churn and sanitizes dynamicEx
   const s1 = cacheHealth(readRows(dir, stableRows));
   const s2 = cacheHealth(readRows(dir, churnRows), { dynamicExtensions: ['eco\u0007\n', 'qqbot'] });
   assert.equal(s1.score, s2.score);
-  assert.match(s2.meaning, /多个扩展实时刷新开头内容/);
+  assert.match(s2.meaning, /请求前缀变化/);
+  assert.doesNotMatch(s2.meaning, /这是正常现象|并非配置出错/);
   assert.equal(s2.evidence.find(({ label }) => label === '已启用的其他扩展').value, 'eco、qqbot');
 }));

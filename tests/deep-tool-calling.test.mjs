@@ -22,7 +22,8 @@ test('isolated executor sends and decodes tools across all three protocols', asy
   const model = 'fixture-model';
   const { tools, toolChoice, ...plainCase } = cases[2];
   const messages = plainCase.messages;
-  const legacyResult = { ok: true, text: '你好！', inputTokens: 12, outputTokens: 8, costCny: 0 };
+  const plainResult = { ok: true, text: '你好！', inputTokens: 12, outputTokens: 8,
+    costCny: null, costUsd: null, listCostUsd: null, allowanceUsd: null, billingSource: null };
   const protocols = {
     openai: {
       payload: { model, messages, stream: false, max_tokens: 512 },
@@ -75,14 +76,14 @@ test('isolated executor sends and decodes tools across all three protocols', asy
         runId: 'fixture', testCase, reservation: executor.reserve(testCase), signal: new AbortController().signal,
       });
       for (const testCase of [plainCase, emptyTools]) {
-        assert.deepEqual(await execute(testCase), legacyResult);
+        assert.deepEqual(await execute(testCase), plainResult);
         assert.deepEqual(payload, fixture.payload);
       }
-      assert.deepEqual(await execute(withTools), { ...legacyResult, toolCalls: [] });
+      assert.deepEqual(await execute(withTools), { ...plainResult, toolCalls: [] });
       assert.deepEqual(payload, { ...fixture.payload, ...fixture.extra });
       providerReply = fixture.reply(true);
       assert.deepEqual(await execute(withTools), {
-        ...legacyResult, text: '', toolCalls: [{ name: tool.name, arguments: fixture.callArgs }],
+        ...plainResult, text: '', toolCalls: [{ name: tool.name, arguments: fixture.callArgs }],
       });
       await execute({ ...withTools, toolChoice: 'required' });
       assert.equal(Object.hasOwn(payload, 'tool_choice'), false);

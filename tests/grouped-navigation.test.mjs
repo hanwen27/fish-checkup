@@ -29,6 +29,44 @@ async function fixture(t) {
   return { world, modelCalls: () => modelCalls };
 }
 
+test('a static or unverified installation cannot be reported as a prefix refresher', async t => {
+  const { world } = await fixture(t);
+  world.passiveInventoryState = { status: 'ready', rows: [
+    { id: 'static-theme', enabled: true }, { id: 'unverified', enabled: null },
+  ] };
+  const result = await world.invoke('hardware', 'report', ['zh']);
+  assert.deepEqual(result.report.extensionDiagnosis.dynamicExtensions, []);
+  assert.doesNotMatch(result.report.extensionDiagnosis.summaryZh, /动态前缀/);
+  assert.ok(!result.report.extensionDiagnosis.warnings.some(w => w.code === 'dynamic-prefix-refresh'));
+});
+
+test('deep alternatives switch the host panel before invoking a different group', async t => {
+  const previous = globalThis.document;
+  globalThis.document = new FakeDocument();
+  t.after(() => { globalThis.document = previous; });
+  const location = { hash: '#/provider/world%3Aself-checkup/deep-checkup' };
+  const pageId = 'world:self-checkup';
+  let deepCtx;
+  const mounted = [];
+  const panels = Object.fromEntries(['deep-checkup', 'hardware', 'tokens', 'persona', 'mental-checkup'].map(
+    key => [key, { mount(ctx) { mounted.push(key); if (key === 'deep-checkup') deepCtx = ctx; } }]));
+  const mount = async panelId => {
+    const ctx = Object.assign(makeCtx({}), { pageId, panelId });
+    ctx.root.ownerDocument.defaultView = { location };
+    t.after(() => ctx._abort());
+    await makeGroupedPanel(panelId, panels).mount(ctx);
+  };
+  for (const [view, panel] of [['mental-checkup', 'persona'], ['hardware', 'hardware']]) {
+    location.hash = '#/provider/world%3Aself-checkup/deep-checkup';
+    await mount('deep-checkup');
+    await deepCtx.navigate(view);
+    assert.equal(mounted.at(-1), 'deep-checkup');
+    assert.ok(location.hash.startsWith('#/provider/world%3Aself-checkup/' + panel));
+    await mount(panel);
+    assert.equal(mounted.at(-1), view);
+  }
+});
+
 test('COO exposes three main categories and routes passive views through operational health', async t => {
   const { world, modelCalls } = await fixture(t);
   const declaration = world.webUi('zh');

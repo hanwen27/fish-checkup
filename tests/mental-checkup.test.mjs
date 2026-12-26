@@ -237,7 +237,7 @@ test('runMentalDeepScan enforces consent, tolerates builtin inspect shape, redac
   assert.equal(st.lastResult.result.moodLevel, 'attention');
 });
 
-test('runMentalDeepScan distinguishes reasoning-exhausted empty text and invalid JSON, and buildMentalPack embeds checklist rules', async (t) => {
+test('runMentalDeepScan distinguishes metered empty text and invalid JSON, and buildMentalPack embeds checklist rules', async (t) => {
   const ws = makeWorkspace(t);
   const packZh = buildMentalPack({ workspaceDir: ws, selectedIds: ['partner', 'constitution'], language: 'zh' });
   const packEn = buildMentalPack({ workspaceDir: ws, selectedIds: ['partner', 'constitution'], language: 'en' });
@@ -263,7 +263,21 @@ test('runMentalDeepScan distinguishes reasoning-exhausted empty text and invalid
   });
   assert.equal(rEmpty.ok, false);
   assert.equal(rEmpty.error, 'empty-content-reasoning');
-  assert.ok(rEmpty.detail);
+  assert.match(rEmpty.detail, /上报.*输出|输出.*计量/);
+  assert.doesNotMatch(rEmpty.detail, /耗在|耗尽/);
+  const readBack = (text) => runMentalDeepScan({
+    workspaceDir: ws, selectedIds: ['partner'], accepted: true, language: 'zh',
+    executor: mkExec({ ok: true, text, inputTokens: 100, outputTokens: 10 }),
+  });
+  for (const text of ['{}', '{"moodLevel":"healthy"}', '{"summary":[],"headline":5}', '{"summary":" "}', '{"oops":"PRIVATE_FRAGMENT",bad}']) {
+    const scan = await readBack(text);
+    assert.equal(scan.ok, false);
+    assert.equal(scan.error, 'invalid-json');
+    assert.doesNotMatch(JSON.stringify(scan), /PRIVATE_FRAGMENT/);
+  }
+  const partial = await readBack('{"summary":"缺少日记样本","moodLevel":"unrecognized"}');
+  assert.equal(partial.ok, true);
+  assert.equal(partial.result.moodLevel, 'unknown');
 
   const rBadJson = await runMentalDeepScan({
     workspaceDir: ws,
@@ -376,7 +390,8 @@ test('passive-diagnostics reports prefixWeight and accurate toolHealth states', 
   writeFileSync(join(dir, 'usage.jsonl'), usageLines + '\n');
   mkdirSync(join(dir, 'runs', 'run-1'), { recursive: true });
 
-  // Case 1: >= 20 main requests and 0 tool calls (empty runs dir -> state: ready, totalCalls: 0)
+  // Case 1: >= 20 main requests and a readable, empty tool log.
+  writeFileSync(join(dir, 'runs', 'run-1', 'toolcalls.jsonl'), '');
   const r0 = collectPassiveDiagnostics({ dataDir: dir, snapshot: {}, contextWindow: 128000, workspaceDir: ws, now });
   assert.equal(r0.prefixWeight.ok, true);
   assert.equal(r0.toolHealth.status, 'no-tool-calls');

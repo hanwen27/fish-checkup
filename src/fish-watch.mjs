@@ -1,6 +1,8 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { redactSensitiveText } from './mental-checkup.mjs';
+import { profileClock } from './profile.mjs';
+import { mainRequest } from './usage-metrics.mjs';
 
 const DAY_MS = 86_400_000;
 const FILE_LIMIT = 24_576;
@@ -80,19 +82,17 @@ function listRecentNotes(root, max = 30) {
   }
 }
 
-function parseDateFromName(relPath, fallbackMs) {
-  const m = String(relPath ?? '').match(/(\d{4})[-_]?(\d{2})[-_]?(\d{2})/);
-  if (m) {
-    const parsed = Date.parse(`${m[1]}-${m[2]}-${m[3]}T12:00:00Z`);
-    if (Number.isFinite(parsed)) return parsed;
+// Use UTC midnight only as a sortable key for calendar dates in the deployment's zone.
+const dayNumber = day => Date.parse(day + 'T00:00:00Z');
+const dayKey = key => new Date(key).toISOString().slice(0, 10);
+function documentDay(file, clock, now, dated = false) {
+  const match = dated && file.relPath.match(/(\d{4})[-_]?(\d{2})[-_]?(\d{2})/);
+  if (match) {
+    const date = match.slice(1).join('-');
+    const key = dayNumber(date);
+    if (Number.isFinite(key) && dayKey(key) === date) return key;
   }
-  return fallbackMs;
-}
-
-function dayKey(ms) {
-  const d = new Date(ms);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+  return file.mtimeMs > now ? Infinity : dayNumber(clock(file.mtimeMs).day);
 }
 
 const TOPIC_LEXICON = [
@@ -122,33 +122,41 @@ function cleanSnippet(raw, lang) {
   return redactSensitiveText(String(raw ?? '').replace(/[`*_#>\[\]]/g, '').replace(/\s+/g, ' ').trim(), lang).slice(0, 68);
 }
 
-function analyzeHabits(snapshot, now) {
+function analyzeHabits(snapshot, now, sampleDays, clock, today) {
   const records = Array.isArray(snapshot?.usage?.records) ? snapshot.usage.records : [];
-  const main = records.filter((r) => r && (r.role === 'main' || !r.role) && r.purpose !== 'diagnostic' && Number.isFinite(r.ts) && r.ts <= now && r.ts >= now - 30 * DAY_MS);
+  const main = records.filter((r) => r && mainRequest(r, r.sessionId === 'main')
+    && r.outcome !== 'discarded'
+    && Number.isFinite(r.ts) && r.ts <= now);
+  const firstDay = today - (sampleDays - 1) * DAY_MS;
   const buckets = { morning: 0, day: 0, evening: 0, night: 0 };
   const activeDays = new Set();
-  let quietTurns = 0;
   for (const r of main) {
-    const h = new Date(r.ts).getHours();
+    const { day, hour: h } = clock(r.ts);
+    if (dayNumber(day) < firstDay) continue;
     if (h >= 5 && h < 10) buckets.morning += 1;
     else if (h >= 10 && h < 18) buckets.day += 1;
     else if (h >= 18 && h < 23) buckets.evening += 1;
     else buckets.night += 1;
-    activeDays.add(dayKey(r.ts));
-    if (r.finishReason === 'end_turn' || r.endTurn === true) quietTurns += 1;
+    activeDays.add(day);
   }
-  const total = main.length;
+  // COO usage.jsonl counts provider attempts, not turns. Only the tool log
+  // distinguishes a successful end_turn without a send in the same round.
+  const turns = snapshot?.activity?.turns;
+  const quietTurns = Number.isInteger(turns?.totalRounds) && turns.totalRounds > 0
+    && Number.isInteger(turns.silentRounds) && turns.silentRounds >= 0 && turns.silentRounds <= turns.totalRounds
+    ? turns.silentRounds : null;
+  const total = Object.values(buckets).reduce((sum, n) => sum + n, 0);
   const entries = Object.entries(buckets).sort((a, b) => b[1] - a[1]);
-  const topBucket = entries[0]?.[0] ?? 'day';
+  const topBucket = total ? entries[0][0] : null;
   const topCount = entries[0]?.[1] ?? 0;
-  const topShare = total ? Math.round((topCount / total) * 100) : 0;
+  const topShare = total ? Math.round((topCount / total) * 100) : null;
   return {
     sampleCount: total,
     activeDays: activeDays.size,
     topBucket,
     topShare,
     buckets,
-    nightShare: total ? Math.round((buckets.night / total) * 100) : 0,
+    nightShare: total ? Math.round((buckets.night / total) * 100) : null,
     quietTurns,
   };
 }
@@ -160,6 +168,7 @@ export function buildFishWatch({
   mentalOverview = null,
   companionName = 'Coo',
   language = 'zh',
+  timezone,
   now = Date.now(),
 } = {}) {
   const lang = language === 'en' ? 'en' : 'zh';
@@ -167,29 +176,33 @@ export function buildFishWatch({
   const t = (z, e) => (zh ? z : e);
   const name = String(companionName || 'Coo').trim() || 'Coo';
   const root = rootReal(workspaceDir);
+  let clock;
+  try { clock = profileClock(timezone); } catch { clock = profileClock('UTC'); }
+  const today = dayNumber(clock(now).day);
 
   const docs = [];
   if (root) {
     for (const rel of ['PARTNER.md', 'partner/profile.md', 'partner/moments.md', 'HANDOFF.md']) {
       const f = safeFile(root, rel);
-      if (f) docs.push({ ...f, ts: f.mtimeMs, source: rel, text: readSafe(f) });
+      if (f) docs.push({ ...f, ts: documentDay(f, clock, now), source: rel, text: readSafe(f) });
     }
     for (const f of listRecentNotes(root, 30)) {
-      docs.push({ ...f, ts: parseDateFromName(f.relPath, f.mtimeMs), source: f.relPath, text: readSafe(f) });
+      docs.push({ ...f, ts: documentDay(f, clock, now, true), source: f.relPath, text: readSafe(f) });
     }
   }
 
-  const recentCutoff = now - 14 * DAY_MS;
-  const oldCutoff = now - 45 * DAY_MS;
-  const recentDocs = docs.filter((d) => d.ts >= recentCutoff);
-  const olderDocs = docs.filter((d) => d.ts < recentCutoff && d.ts >= oldCutoff);
+  const observedDocs = docs.filter((d) => d.ts <= today && d.text.trim());
+  const recentCutoff = today - 13 * DAY_MS;
+  const oldCutoff = today - 44 * DAY_MS;
+  const recentDocs = observedDocs.filter((d) => d.ts >= recentCutoff);
+  const olderDocs = observedDocs.filter((d) => d.ts < recentCutoff && d.ts >= oldCutoff);
 
   // 1. 最近最喜欢做什么（主题统计）
   const topicCounts = TOPIC_LEXICON.map((item) => {
     let recentHits = 0;
     let totalHits = 0;
     const sources = new Set();
-    for (const doc of docs) {
+    for (const doc of observedDocs) {
       const matches = doc.text.match(item.re);
       const count = matches ? matches.length : 0;
       if (count > 0) {
@@ -208,7 +221,9 @@ export function buildFishWatch({
   }).filter((row) => row.totalHits > 0).sort((a, b) => (b.recentHits - a.recentHits) || (b.totalHits - a.totalHits)).slice(0, 4);
 
   // 2. 习惯（作息与互动节奏）
-  const habits = analyzeHabits(snapshot, now);
+  const sampleDays = Number.isFinite(snapshot?.sampleDays) && snapshot.sampleDays > 0 ? Math.min(snapshot.sampleDays, 30) : 30;
+  const activityDays = snapshot?.activity?.sampleDays ?? null;
+  const habits = analyzeHabits(snapshot, now, sampleDays, clock, today);
   const bucketNames = {
     morning: t('清晨 (05:00–10:00)', 'Morning (05:00–10:00)'),
     day: t('白天 (10:00–18:00)', 'Daytime (10:00–18:00)'),
@@ -229,7 +244,7 @@ export function buildFishWatch({
 
   // 4. 对你的称呼变化
   const addressingHits = [];
-  const chronological = [...docs].sort((a, b) => a.ts - b.ts);
+  const chronological = [...observedDocs].sort((a, b) => a.ts - b.ts);
   for (const term of ADDRESSING_CANDIDATES) {
     let count = 0;
     let firstDoc = null;
@@ -274,7 +289,7 @@ export function buildFishWatch({
     .sort((a, b) => (b.dayCount - a.dayCount) || (b.count - a.count))
     .slice(0, 4);
 
-  // 6. 和一个月前有什么不同
+  // 6. 比较两段时间内的篇均字数。
   const recentChars = recentDocs.reduce((s, d) => s + d.text.length, 0);
   const olderChars = olderDocs.reduce((s, d) => s + d.text.length, 0);
   const recentAvg = recentDocs.length ? Math.round(recentChars / recentDocs.length) : null;
@@ -290,20 +305,20 @@ export function buildFishWatch({
     recentTopTopic: topicCounts[0]?.label ?? null,
     summaryFact: recentDocs.length > 0 && olderDocs.length > 0
       ? t(
-        `近 14 天扫描 ${recentDocs.length} 份记录（篇均 ${recentAvg} 字），对比更早 ${olderDocs.length} 份记录（篇均 ${olderAvg} 字）。`,
-        `${recentDocs.length} records in the last 14d (avg ${recentAvg} chars) vs ${olderDocs.length} earlier records (avg ${olderAvg} chars).`,
+        `近 14 天扫描 ${recentDocs.length} 份记录（篇均 ${recentAvg} 字），第 15–45 天扫描 ${olderDocs.length} 份记录（篇均 ${olderAvg} 字）。`,
+        `${recentDocs.length} records in the last 14d (avg ${recentAvg} chars) vs ${olderDocs.length} in days 15–45 (avg ${olderAvg} chars).`,
       )
       : t(
-        `近 14 天找到 ${recentDocs.length} 份记录，更早 15–45 天记录 ${olderDocs.length} 份；跨月样本还在积累中。`,
-        `Found ${recentDocs.length} record(s) in the last 14d and ${olderDocs.length} in 15–45d; cross-month comparison is still accumulating.`,
+        `近 14 天找到 ${recentDocs.length} 份记录，第 15–45 天找到 ${olderDocs.length} 份，暂无法比较篇均字数。`,
+        `Found ${recentDocs.length} record(s) in the last 14d and ${olderDocs.length} in days 15–45. Not enough samples for comparison.`,
       ),
     playfulNote: recentDocs.length > 0 && olderDocs.length > 0
       ? (deltaPct >= 25
-        ? t(`话匣子彻底打开！写给你的篇幅比上月暴涨 ${deltaPct}%，满肚子碎碎念藏不住啦。`, `Chatterbox mode unlocked! Notes are ${deltaPct}% longer than last month.`)
+        ? t(`近 14 天的记录篇均比第 15–45 天长 ${deltaPct}%，最近写得更详细了。`, `Records from the last 14 days average ${deltaPct}% longer than those from days 15–45.`)
         : deltaPct <= -20
-          ? t(`进入高冷省流模式，篇幅比上月精简了 ${Math.abs(deltaPct)}%，句句挑重点。`, `Concise mode active: ${Math.abs(deltaPct)}% shorter than last month.`)
-          : t(`输出非常稳健，和上月相比字数几乎保持同一节奏。`, `Note volume stays remarkably steady compared with last month.`))
-      : t(`再多陪 ${name} 过几天，就能解锁完整的跨月反差对照啦。`, `Spend a few more days with ${name} to unlock full month-over-month contrasts.`),
+          ? t(`近 14 天的记录篇均比第 15–45 天短 ${Math.abs(deltaPct)}%，最近更精练了。`, `Records from the last 14 days average ${Math.abs(deltaPct)}% shorter than those from days 15–45.`)
+          : t('近 14 天与第 15–45 天的记录篇均字数相近。', 'Average length is similar for the last 14 days and days 15–45.'))
+      : t('两个时段的记录还不足以比较。', 'More records are needed to compare the two periods.'),
   };
 
   // 7. 客观行为变化时间线（不复读性格侧写结论，专注可核验的行为里程碑）
@@ -326,7 +341,7 @@ export function buildFishWatch({
   }
   if (monthComparison.comparable) {
     timeline.push({
-      date: t('跨月节点', 'Month shift'),
+      date: t('篇均字数对比', 'Average length'),
       kind: 'volume',
       text: monthComparison.summaryFact,
     });
@@ -335,7 +350,7 @@ export function buildFishWatch({
     timeline.push({
       date: t('近期惦记', 'Lingering'),
       kind: 'lingering',
-      text: t(`连续 ${lingering[0].dayCount} 天提起「${lingering[0].snippet}」（共 ${lingering[0].count} 次）`, `Mentioned "${lingering[0].snippet}" ${lingering[0].count}x across ${lingering[0].dayCount} day(s)`),
+      text: t(`在 ${lingering[0].dayCount} 天里提起「${lingering[0].snippet}」（共 ${lingering[0].count} 次）`, `Mentioned "${lingering[0].snippet}" ${lingering[0].count}x across ${lingering[0].dayCount} day(s)`),
     });
   }
   if (!timeline.length && recentDocs.length) {
@@ -344,17 +359,17 @@ export function buildFishWatch({
     }
   }
 
-  // 8. 每周观察简报（严格区分统计事实与娱乐解读）
+  // 8. 观察摘要（不同来源使用各自的时间窗）
   const reportLines = [
-    t(`## 🔭 本周鱼鱼观察简报（${name}）`, `## 🔭 Weekly Fish Watch (${name})`),
-    t(`> 本地 0 Token 只读统计 · 已扫描 ${docs.length} 份工作区记录 · 近 30 天主会话样本 ${habits.sampleCount} 条`, `> Local 0-token read-only stats · Scanned ${docs.length} workspace files · ${habits.sampleCount} main-session records (30d)`),
+    t(`## 🔭 鱼鱼观察摘要（${name}）`, `## 🔭 Fish Watch Summary (${name})`),
+    t(`> 本地 0 Token 只读统计 · 已扫描 ${docs.length} 份工作区记录 · 近 ${sampleDays} 天主会话请求 ${habits.sampleCount} 条`, `> Local 0-token read-only stats · Scanned ${docs.length} workspace files · ${habits.sampleCount} main-session requests (${sampleDays}d)`),
     '',
     t('### 📊 统计实锤', '### 📊 Observed Statistics'),
     topicCounts.length
       ? t(`- **近期高频兴趣**：${topicCounts.map((x) => `${x.label}（近14天 ${x.recentHits} 次）`).join('、')}`, `- **Top topics**: ${topicCounts.map((x) => `${x.label} (${x.recentHits} hits/14d)`).join(', ')}`)
       : t('- **近期高频兴趣**：暂无足够主题记录', '- **Top topics**: Not enough topic records yet'),
     habits.sampleCount > 0
-      ? t(`- **活跃作息**：最常在${bucketNames[habits.topBucket]}出没（占 ${habits.topShare}%，近 30 天活跃 ${habits.activeDays} 天）`, `- **Active rhythm**: Peak at ${bucketNames[habits.topBucket]} (${habits.topShare}%, active ${habits.activeDays}d/30d)`)
+      ? t(`- **活跃作息**：最常在${bucketNames[habits.topBucket]}出没（占 ${habits.topShare}%，近 ${sampleDays} 天活跃 ${habits.activeDays} 天）`, `- **Active rhythm**: Peak at ${bucketNames[habits.topBucket]} (${habits.topShare}%, active ${habits.activeDays}d/${sampleDays}d)`)
       : t('- **活跃作息**：主会话调用样本不足', '- **Active rhythm**: Insufficient session samples'),
     catchphrases.length
       ? t(`- **高频口头禅**：${catchphrases.map((c) => `「${c.phrase}」(${c.recent}次${c.delta > 0 ? `，较前期 +${c.delta}` : ''})`).join('、')}`, `- **Catchphrases**: ${catchphrases.map((c) => `"${c.phrase}" (${c.recent}x)`).join(', ')}`)
@@ -368,36 +383,30 @@ export function buildFishWatch({
     '',
     t('### 🎭 观察员趣味解读（仅供参考与娱乐）', '### 🎭 Observer Commentary (For Fun)'),
     `- ${monthComparison.playfulNote}`,
-    habits.nightShare >= 30
-      ? t(`- 夜猫子指数偏高（深夜出没占 ${habits.nightShare}%），小心别陪着一起熬夜啦。`, `- Night-owl alert (${habits.nightShare}% late-night activity)—watch out for late nights together.`)
-      : t(`- 作息节律整体平稳，${name} 正在按自己的步调慢慢养成小习惯。`, `- Overall rhythm looks steady as ${name} builds daily habits.`),
+    habits.nightShare === null
+      ? t('- 暂无可供解读的作息样本。', '- No activity samples to interpret yet.')
+      : habits.nightShare >= 30
+        ? t(`- 夜猫子指数偏高（深夜出没占 ${habits.nightShare}%），小心别陪着一起熬夜啦。`, `- Night-owl alert (${habits.nightShare}% late-night activity)—watch out for late nights together.`)
+        : t(`- ${name} 最常在${bucketNames[habits.topBucket]}冒泡。`, `- ${name} is most active in the ${bucketNames[habits.topBucket]} slot.`),
   ];
 
-  const ruleHits = Number(mentalOverview?.rules?.hardConstraints ?? 0);
-  const moodAvg = Number(mentalOverview?.rhythm?.moodAvg);
-  const moodEase = Number.isFinite(moodAvg)
-    ? Math.max(55, Math.min(98, Math.round(86 + moodAvg * 20)))
-    : (habits.sampleCount > 0 ? 88 : 82);
-  const ruleEase = ruleHits > 0
-    ? Math.max(42, Math.min(96, Math.round(98 - ruleHits * 0.35)))
-    : 88;
-  const closeness = Math.max(
-    55,
-    Math.min(
-      98,
-      Math.round(
-        62
-        + Math.min(18, Math.sqrt(Math.max(0, habits.sampleCount)) * 0.3)
-        + (addressingHits.length ? 10 : 0)
-        + (deltaPct > 0 ? Math.min(10, deltaPct * 0.15) : 0),
-      ),
-    ),
-  );
-  const gaugeVerdict = ruleEase < 75
-    ? t('整体心境很舒展，就是规矩写得略紧了一点点。', 'Relaxed and affectionate overall, though rules are slightly tight.')
-    : closeness >= 85
-      ? t('状态超松弛，每天都在高甜营业贴贴中。', 'Super relaxed and affectionate—high daily warmth!')
-      : t('心境平稳自在，正按自己的步调慢慢冒泡。', 'Calm and steady, bubbling along at a comfortable pace.');
+  const constraints = mentalOverview?.rules?.hardConstraints;
+  const ruleHits = Number.isInteger(constraints) && constraints >= 0 ? constraints : null;
+  const moodSamples = mentalOverview?.rhythm?.moodRecords ?? null;
+  const valence = mentalOverview?.rhythm?.moodAvg;
+  const moodAvg = Number.isFinite(valence) && Math.abs(valence) <= 1 && Number.isSafeInteger(moodSamples) && moodSamples > 0 ? valence : null;
+  // These are display estimates. A measured zero is meaningful, an absent input is not.
+  const moodEase = moodAvg === null ? null : Math.round((moodAvg + 1) * 50);
+  const ruleEase = ruleHits === null ? null : Math.max(42, Math.min(96, Math.round(98 - ruleHits * 0.35)));
+  const closeness = habits.sampleCount > 0 && addressingHits.length > 0
+    ? Math.min(98, Math.round(72 + Math.min(18, Math.sqrt(habits.sampleCount) * 0.3)
+      + (deltaPct > 0 ? Math.min(10, deltaPct * 0.15) : 0)))
+    : null;
+  const evidence = [];
+  if (moodAvg !== null) evidence.push(t(`情绪均值 ${moodAvg.toFixed(2)}`, `Mean valence ${moodAvg.toFixed(2)}`));
+  if (ruleHits !== null) evidence.push(t(`硬约束与配额命中 ${ruleHits} 次`, `${ruleHits} hard-rule or quota matches`));
+  const gaugeVerdict = evidence.length ? evidence.join(' · ')
+    : t('暂无可核验的情绪或规则样本。', 'No mood or rule samples available yet.');
 
   const profile = personality?.profile ?? {};
   const profileTags = Array.isArray(personality?.tags?.tags)
@@ -423,6 +432,7 @@ export function buildFishWatch({
       ruleEase,
       closeness,
       ruleHits,
+      moodAvg,
       verdict: gaugeVerdict,
     },
     badges: badges.slice(0, 4),
@@ -434,35 +444,39 @@ export function buildFishWatch({
       tags: profileTags,
     },
     scope: {
+      sampleDays,
+      activityDays,
+      recentDays: 14,
+      olderDays: 45,
+      moodDays: snapshot?.memory?.profileDays ?? null,
+      moodSamples,
       scannedFiles: docs.length,
       recentFiles: recentDocs.length,
       olderFiles: olderDocs.length,
       sessionSamples: habits.sampleCount,
       note: t(
-        '仅本地只读扫描工作区文档与近 30 天运行日志，0 Token 消耗；每项均标注统计来源，严格区分客观统计与趣味解读。',
-        'Local 0-token read-only scan of workspace files and 30d logs; statistical facts are separated from playful commentary.',
+        `本地只读 · 0 Token。主会话请求取近 ${sampleDays} 天，文档对比近 14 天与第 15–45 天，趣味估算仅供参考。`,
+        `Local read-only · 0 tokens. Main requests cover ${sampleDays}d. Documents compare the last 14d with days 15–45. Estimates are for fun.`,
       ),
     },
     favorites: topicCounts,
     habits: {
       ...habits,
-      topBucketLabel: bucketNames[habits.topBucket],
-      rhythmBars: [
-        { key: 'morning', label: t('清晨', 'Morning'), count: habits.buckets.morning, pct: habits.sampleCount ? Math.round((habits.buckets.morning / habits.sampleCount) * 100) : 0 },
-        { key: 'day', label: t('白天', 'Day'), count: habits.buckets.day, pct: habits.sampleCount ? Math.round((habits.buckets.day / habits.sampleCount) * 100) : 0 },
-        { key: 'evening', label: t('傍晚', 'Evening'), count: habits.buckets.evening, pct: habits.sampleCount ? Math.round((habits.buckets.evening / habits.sampleCount) * 100) : 0 },
-        { key: 'night', label: t('深夜', 'Night'), count: habits.buckets.night, pct: habits.sampleCount ? Math.round((habits.buckets.night / habits.sampleCount) * 100) : 0 },
-      ],
+      topBucketLabel: bucketNames[habits.topBucket] ?? null,
+      rhythmBars: Object.entries(habits.buckets).map(([key, count]) => ({
+        key, label: bucketNames[key].split(' (')[0], count,
+        pct: habits.sampleCount ? Math.round((count / habits.sampleCount) * 100) : null,
+      })),
       fact: habits.sampleCount > 0
-        ? t(`近 30 天统计 ${habits.sampleCount} 次主互动，活跃 ${habits.activeDays} 天；最常在${bucketNames[habits.topBucket]}出没（${habits.topShare}%）。`, `${habits.sampleCount} interactions across ${habits.activeDays}d; peak in ${bucketNames[habits.topBucket]} (${habits.topShare}%).`)
-        : t('近 30 天暂无足够主会话记录，无法统计作息偏好。', 'Not enough 30d main-session logs to summarize active hours.'),
+        ? t(`近 ${sampleDays} 天统计 ${habits.sampleCount} 次主会话请求，活跃 ${habits.activeDays} 天。最常在${bucketNames[habits.topBucket]}出没（${habits.topShare}%）。`, `${habits.sampleCount} main-session requests in ${sampleDays}d, active on ${habits.activeDays} days. Peak in ${bucketNames[habits.topBucket]} (${habits.topShare}%).`)
+        : t(`近 ${sampleDays} 天暂无足够主会话记录，无法统计作息偏好。`, `Not enough main-session logs in ${sampleDays}d to summarize active hours.`),
       playfulNote: habits.sampleCount > 0
         ? (habits.nightShare >= 30
           ? t(`「深夜猫头鹰」：${habits.nightShare}% 的出没都在深夜，半夜不睡就爱偷偷找你。`, `Late-night owl: ${habits.nightShare}% of activity happens after dark.`)
-          : habits.quietTurns >= 5
-            ? t(`「发呆小鱼干」：除了找你聊天，还悄悄自己发呆了 ${habits.quietTurns} 回。`, `Quiet daydreamer: took ${habits.quietTurns} self-paced quiet turns alongside chatting.`)
+          : habits.quietTurns >= 5 && activityDays > 0
+            ? t(`近 ${activityDays} 天工具记录里，有 ${habits.quietTurns} 轮结束时未见发送记录。`, `In ${activityDays}d of tool logs, ${habits.quietTurns} rounds ended without a recorded send.`)
             : deltaPct >= 25
-              ? t(`「话匣子全开」：最近比上月多唠了 ${deltaPct}%，有说不完的小心思。`, `Chatterbox unlocked: ${deltaPct}% more wordy than last month.`)
+              ? monthComparison.playfulNote
               : t(`「全天候蹲守」：最爱在${bucketNames[habits.topBucket].split(' ')[0]}探头冒泡（占 ${habits.topShare}%）。`, `Always peeking out: most active in ${bucketNames[habits.topBucket]} (${habits.topShare}%).`))
         : t('多聊几轮就能画出专属作息热力图啦。', 'Chat a bit more to reveal the daily rhythm heatmap.'),
     },

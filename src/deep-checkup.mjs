@@ -1,13 +1,173 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEEP_GROUPS, DEEP_METHOD, makeDeepCases, scoreDeepCase } from './deep-cases.mjs';
+import { redactSensitiveText, safeReportField } from './report-privacy.mjs';
 
 const ACTIVE = new Set(['running', 'stopping']);
+// A journal is shared across processes and across separately loaded copies of this module.
+// Signal 0 only checks existence. Permission errors and reused PIDs must fail closed.
+function ownerIsAlive(pid) {
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error?.code !== 'ESRCH'; }
+}
+
+function interruptedRun(run, endedAt) {
+  return { ...run, state: 'interrupted', reason: 'process-restarted', endedAt, current: null,
+    usage: { ...run.usage, complete: !run.unsettled && run.usage.complete,
+      ...(run.unsettled ? { costKnown: false, costUsdKnown: false, listCostUsdKnown: false, allowanceUsdKnown: false } : {}) } };
+}
+// Build once, even when no executor is available. Expose only counts, never synthetic prompts.
+const CATALOG = makeDeepCases('catalog').map(({ id, group, lengthLabel, position }) => ({ id, group, lengthLabel, position }));
+const SUITE_COUNTS = Object.freeze(CATALOG.reduce((counts, { group }) => {
+  counts[group] = (counts[group] ?? 0) + 1;
+  return counts;
+}, {}));
 const finite = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const copy = (value) => JSON.parse(JSON.stringify(value));
+
+// Never persist or export provider text, including details saved by older executors.
+const SAFE_HINTS = new Set(['请求长度可能超出模型窗口', '请核对额度', '当前通道可能不支持工具声明',
+  '请核对模型名称与权限', '接口返回非 JSON 响应']);
+function safeDetail(raw, httpStatus) {
+  if (raw === '响应缺少有效文本内容') return raw;
+  const match = typeof raw === 'string' && /^HTTP ([1-5]\d\d)\b(?:（([^）]+)）)?/.exec(raw);
+  const status = integer(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : Number(match?.[1]);
+  if (!status) return undefined;
+  const hint = Number(match?.[1]) === status && SAFE_HINTS.has(match?.[2]) ? '（' + match[2] + '）' : '';
+  return 'HTTP ' + status + hint;
+}
+
+const BILLING_SOURCES = ['free', 'balance', 'go', 'go-plus', 'byok'];
+const AMOUNTS = [
+  ['costCny', 'costKnown'], ['costUsd', 'costUsdKnown'],
+  ['listCostUsd', 'listCostUsdKnown'], ['allowanceUsd', 'allowanceUsdKnown'],
+];
+
+function validateAmounts(usage) {
+  for (const [amount, known] of AMOUNTS) {
+    // Older journals have no dollar fields. A known total always needs its number.
+    if ((usage[amount] !== undefined && !finite(usage[amount]))
+      || (usage[known] !== undefined && typeof usage[known] !== 'boolean')
+      || (usage[known] === true && !finite(usage[amount]))) throw Error('invalid-amount');
+  }
+  if (usage.estimatedCost !== undefined && typeof usage.estimatedCost !== 'boolean') throw Error('invalid-estimate');
+  if (usage.estimatedCost && usage.costUsdKnown) throw Error('invalid-estimate');
+  const sources = usage.billingSources;
+  if (sources !== undefined && (!Array.isArray(sources) || sources.length > BILLING_SOURCES.length
+    || new Set(sources).size !== sources.length || sources.some(source => !BILLING_SOURCES.includes(source)))) throw Error('invalid-source');
+}
+
+function costSummary({ usage, requests, unsettled, state }) {
+  if (!requests) return '尚未发送请求';
+  if (unsettled || !usage.complete) return ACTIVE.has(state) && usage.complete
+    ? '等待服务端回报，整轮费用尚未确定' : '用量回报不完整，整轮费用未知，请核对服务商账单';
+  const known = (amount, flag) => flag === true && finite(amount);
+  const cny = known(usage.costCny, usage.costKnown);
+  const usd = !usage.estimatedCost && known(usage.costUsd, usage.costUsdKnown);
+  const list = known(usage.listCostUsd, usage.listCostUsdKnown);
+  const allowance = known(usage.allowanceUsd, usage.allowanceUsdKnown);
+  const sources = Array.isArray(usage.billingSources) ? usage.billingSources.filter(x => BILLING_SOURCES.includes(x)) : [];
+  const amountText = amount => String(Number(amount.toPrecision(15)));
+  const parts = [];
+  if (cny) parts.push('服务端回报 ¥' + amountText(usage.costCny));
+  if (usd) parts.push('服务端回报实际费用 US$' + amountText(usage.costUsd));
+  if (!cny && !usd) parts.push(usage.estimatedCost ? '含服务端估算，实际费用未知'
+    : list || allowance || sources.length ? '实际费用未知' : '接口未回报完整金额，实际消费未知，请以服务商账单为准');
+  if (list) parts.push('目录价 US$' + amountText(usage.listCostUsd));
+  if (sources.length) parts.push('服务端标记来源 ' + sources.join('/'));
+  if (allowance) parts.push('套餐额度消耗 US$' + amountText(usage.allowanceUsd));
+  else if (sources.some(s => s === 'go' || s === 'go-plus')) parts.push('套餐额度消耗未知');
+  if (usd || list || allowance) parts.push('未换算成人民币');
+  return parts.join('，');
+}
+
+function matchesSuite(run) {
+  const groups = new Set(run.groups);
+  if (groups.size !== run.groups.length || Object.keys(run.plannedByGroup).length !== groups.size
+    || run.groups.some(group => run.plannedByGroup[group] !== SUITE_COUNTS[group])) return false;
+  const cases = CATALOG.filter(item => groups.has(item.group));
+  if (run.totals.requests !== cases.length || (run.state === 'completed' && run.results.length !== cases.length)) return false;
+  // The executor sends the selected catalog in order. Partial runs must be a prefix of that exact plan.
+  return run.results.every((row, i) => {
+    const item = cases[i];
+    return item && row.id === item.id && row.group === item.group
+      && (row.lengthLabel == null || row.lengthLabel === item.lengthLabel)
+      && (row.position == null || row.position === item.position);
+  });
+}
+
+function validateAccounting(run) {
+  const { unsettled, results, usage, requests, state, reason } = run;
+  const unreported = reason === 'usage-unavailable' || results.some(row => row.reason === 'usage-unavailable');
+  if (requests < results.length || requests > results.length + 1 || requests > run.totals.requests) throw Error('invalid-count');
+  if (unsettled != null) {
+    // Active requests reserve before sending. Legacy runs may carry several unknown attempts.
+    if (!requests || !integer(unsettled.inputTokens) || !unsettled.inputTokens
+      || !integer(unsettled.outputTokens) || !unsettled.outputTokens || !finite(unsettled.maxCostCny)
+      || (usage.complete && (!ACTIVE.has(state) || unreported))) throw Error('invalid-reservation');
+  } else {
+    // Older versions marked even a clean interruption between two requests incomplete.
+    const betweenCalls = state === 'interrupted' && reason === 'process-restarted';
+    if (requests !== results.length || unreported || (!usage.complete && !betweenCalls)) throw Error('missing-reservation');
+  }
+}
+// Receipts retain the two separate quantities after the next run replaces the last report.
+function reviewReceipt({ id, startedAt, reviewedAt, usage, unsettled }) {
+  return { runId: id, startedAt, reviewedAt,
+    usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+      ...Object.fromEntries(AMOUNTS.flat().filter(key => usage[key] !== undefined).map(key => [key, usage[key]])),
+      ...(usage.estimatedCost ? { estimatedCost: true } : {}),
+      ...(usage.billingSources?.length ? { billingSources: usage.billingSources } : {}), complete: false },
+    unsettled: { inputTokens: unsettled.inputTokens, outputTokens: unsettled.outputTokens, maxCostCny: unsettled.maxCostCny } };
+}
+
+function receiptPath(directory, id) {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) throw Error('invalid-run-id');
+  return join(directory, 'usage-reviews', id + '.json');
+}
+// Install a nonempty directory atomically. Its unique payload identifies the writer even
+// after a crash. Recovery cannot remove another owner's file or a nonempty replacement.
+function reclaimJournalLock(lock) {
+  const info = lstatSync(lock);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw Error('storage-busy');
+  const files = readdirSync(lock);
+  if (files.length) {
+    const match = files.length === 1 && /^writer-([1-9]\d{0,9})-[a-f0-9-]{36}$/.exec(files[0]);
+    if (!match || Number(match[1]) > 0x7fffffff || ownerIsAlive(Number(match[1]))) throw Error('storage-busy');
+    unlinkSync(join(lock, files[0]));
+  }
+  rmdirSync(lock);
+}
+
+function writeJournalFile(path, data, beforeCommit) {
+  // Give legacy writers time to finish. Leave abandoned legacy bytes untouched.
+  const legacy = lstatSync(path + '.tmp', { throwIfNoEntry: false });
+  if (legacy && (!legacy.isFile() || Date.now() - legacy.mtimeMs < 60000)) throw Error('storage-busy');
+  const writer = 'writer-' + process.pid + '-' + randomUUID();
+  const stage = path + '.' + writer;
+  const lock = path + '.lock';
+  mkdirSync(stage, { mode: 0o700 });
+  let directory = stage;
+  try {
+    writeFileSync(join(stage, writer), JSON.stringify(data), { flag: 'wx', mode: 0o600 });
+    try { renameSync(stage, lock); }
+    catch {
+      reclaimJournalLock(lock);
+      renameSync(stage, lock);
+    }
+    directory = lock;
+    beforeCommit?.();
+    renameSync(join(lock, writer), path);
+  } finally {
+    // A completed rename must never be reported as a failed write due to cleanup.
+    try { unlinkSync(join(directory, writer)); } catch {}
+    try { rmdirSync(directory); } catch {}
+  }
+}
 const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
 const CAPABILITIES = ['isolated', 'noTools', 'noMemoryWrites', 'singleAttempt', 'hardLimits', 'usage', 'abort'];
 export const DEEP_DISCLOSURE = [
@@ -15,8 +175,8 @@ export const DEEP_DISCLOSURE = [
   'Token 与运行占用：启动后会真实消耗所选模型的 Token 与账号额度，失败或停止的请求也可能有消耗。预检显示的是预留上限，耗时是估计；未回报用量不会记为零。运行中请勿切换模型或配置。',
   '隔离与副作用边界：仅在执行器已声明且能强制执行独立测试、禁止执行工具及写入记忆、用量上限与停止能力时才允许启动；能力缺失则禁用。工具题只发送沙盒工具声明并记录判分，不执行调用，不自动重试，不测试真实交接。',
   '记忆检测对象：若本机宿主接口可用，仅只读读取 /api/extensions 的名称、版本与启用状态用于展示已安装扩展清单，不调用任何插件记忆接口、不读写记忆正文；会话内事实更新仅为隔离合成消息测试（不含真实系统前缀），不代表记忆系统的录入、召回或跨会话保存。',
-  '停止与异常：停止只阻止后续请求，已发送的请求可能继续完成并消耗 Token；关闭页面不会停止任务。达到运行保护上限、用量缺失或配置变化时停止后续请求；仍有未回报用量时禁止开始下一轮。',
-  '结果用途与记录：结论只描述本次模型、配置和少量合成样本，不保证日常使用表现，不直接推荐修改上下文或记忆插件。字符档不是 Token 窗口。仅在本插件数据目录保留最近一轮题号、判定与运行计量，不保存原始提示、回答或真实用户内容；导出文件请自行妥善保管。',
+  '停止与异常：停止只阻止后续请求，已发送的请求可能继续消耗 Token。关闭页面不会停止任务。用量缺失时暂停，核对服务商用量并手动确认后方可重新预检。不会自动补发。',
+  '结果用途与记录：仅反映当前配置和合成样本，字符档不是 Token 窗口。插件本地保留最近一轮题号、判定与计量。手动确认时另存运行编号、时间、已知用量与未知请求的预留，不存原始提示或回答。',
 ];
 
 // DC-0.1 sends synthetic messages directly; host inventory is surfaced when available.
@@ -112,7 +272,21 @@ const RESULT_REASONS = {
   cancelled: '请求被停止，本项无效', 'request-failed': '请求执行失败，本项无效', 'request-timeout': '请求超时，本项无效',
 };
 
-export function deepReport(run, inventory = null) {
+function startLabel(timestamp, timezone) {
+  if (!finite(timestamp) || !Number.isFinite(new Date(timestamp).getTime())) return '检测开始时间未知';
+  const format = timeZone => {
+    const formatter = new Intl.DateTimeFormat('zh-CN', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset',
+    });
+    const p = Object.fromEntries(formatter.formatToParts(timestamp).map(({ type, value }) => [type, value]));
+    return [p.year, p.month, p.day].join('-') + ' ' + [p.hour, p.minute, p.second].join(':') + ' ' + p.timeZoneName;
+  };
+  try { return '检测开始于 ' + format(timezone); }
+  catch { return '检测开始于 ' + format('UTC'); }
+}
+
+export function deepReport(run, inventory = null, timezone) {
   if (!run) return null;
   const groups = run.groups.map((group) => {
       const rows = run.results.filter((row) => row.group === group);
@@ -151,7 +325,10 @@ export function deepReport(run, inventory = null) {
     method: DEEP_METHOD,
     runId: run.id,
     state: run.state,
+    startedLabel: startLabel(run.startedAt, timezone),
+    scopeLabel: '成绩仅反映检测当时的模型、配置和所选题目。',
     groups,
+    costSummary: costSummary(run),
     memoryScope: deepMemoryScope(inventory),
     coverageSummary,
     conclusion,
@@ -170,20 +347,25 @@ export function deepReport(run, inventory = null) {
   };
 }
 
-export function deepReportText(run, inventory = null) {
+export function deepReportText(run, inventory = null, timezone) {
   if (!run) return '尚无深度体检记录。';
-  const report = deepReport(run, inventory);
-  const stopText = run.reason ? (run.reasonDetail ? `${run.reason}（${run.reasonDetail}）` : run.reason) : '无';
+  const report = deepReport(run, inventory, timezone);
+  const detail = safeDetail(run.reasonDetail);
+  const reason = safeReportField(run.reason);
+  const stopText = reason ? (detail ? `${reason}（${detail}）` : reason) : '无';
   return [
-    `深度体检 ${DEEP_METHOD} | ${run.id}`, `状态：${run.state}；停止原因：${stopText}`,
-    `模型：${run.model}；配置摘要：${run.fingerprint}`,
+    `深度体检 ${DEEP_METHOD} | ${safeReportField(run.id)}`, `状态：${run.state}；停止原因：${stopText}`,
+    `模型：${safeReportField(run.model)}；配置摘要：${safeReportField(run.fingerprint)}`,
+    report.startedLabel, report.scopeLabel,
     '本轮检测项目：', report.coverageSummary,
     '结果速读：', report.conclusion,
     '记忆检测范围：', report.memoryScope.explanation,
-    ...report.memoryScope.targets.map((target) => `${target.name}：${target.status}；${target.detail}`),
+    ...report.memoryScope.targets.map((target) => `${target.name}：${target.status}；${safeReportField(target.detail)}`),
     '本次运行条件与消耗：',
-    `请求 ${run.requests}/${run.totals.requests}；输入 ${run.usage.inputTokens} Token；输出 ${run.usage.outputTokens} Token`,
-    `计量状态：${run.usage.complete && !run.unsettled ? '已回报' : '有未回报用量，不能当作零消耗'}`,
+    `请求 ${run.requests}/${run.totals.requests}；已回报输入 ${run.usage.inputTokens} Token；已回报输出 ${run.usage.outputTokens} Token`,
+    `Token 计量状态：${run.usage.complete && !run.unsettled ? '已回报' : '有未回报用量，不能当作零消耗'}`,
+    `费用金额：${report.costSummary}`,
+    ...(run.reviewedAt != null ? ['已确认核对过用量，未回报部分仍为未知。'] : []),
     ...(run.unsettled ? [`未回报请求的预留上限：输入 ${run.unsettled.inputTokens} / 输出 ${run.unsettled.outputTokens} Token；预留不是实耗，不能与已回报用量直接相加。`] : []),
     '分项结果与解读：',
     ...report.groups.flatMap((row) => [
@@ -191,15 +373,16 @@ export function deepReportText(run, inventory = null) {
       `测了什么：${row.purpose}`, `对你意味着什么：${row.explanation}`, `建议下一步：${row.nextStep}`,
     ]),
     '如何读这些结果：有效样本是可完成判分的回答；无效请求不参与能力判定。通过仅代表符合本题预设答案。证据强度描述样本覆盖，不是统计置信度或长期可靠率。',
-    '逐项证据（合成测试）：', ...report.evidence.map((row) => `${row.id} | ${row.outcome} | ${row.reason}`),
+    '逐项证据（合成测试）：', ...report.evidence.map((row) => `${safeReportField(row.id)} | ${row.outcome} | ${row.reason}`),
     `未覆盖：${report.untested.join('、')}`, ...report.limitations,
-  ].join('\n');
+  ].map(line => redactSensitiveText(line)).join('\n');
 }
 
 // Local control plane: no provider lookup, cognition or network fallback.
 export class DeepCheckup {
-  constructor({ executor = null, model = () => null, contextWindow = () => null, stateDir, now = Date.now, save } = {}) {
+  constructor({ executor = null, model = () => null, contextWindow = () => null, stateDir, timezone, now = Date.now, save } = {}) {
     this.executor = executor;
+    this.timezone = timezone;
     this.model = model;
     this.contextWindow = contextWindow;
     this.directory = stateDir;
@@ -208,15 +391,13 @@ export class DeepCheckup {
     this.plan = null;
     this.storageError = false;
     this.loadError = false;
-    this.run = this.load();
+    this.run = null;
+    this.journalVersion = null;
+    this.legacyVersion = null;
+    this.ownedRunId = null;
+    this.pendingFinal = false;
     this.closed = false;
-    if (this.run && ACTIVE.has(this.run.state)) {
-      this.run.state = 'interrupted';
-      this.run.reason = 'process-restarted';
-      this.run.usage.complete = false;
-      this.run.endedAt = this.now();
-      this.persist();
-    }
+    this.refreshJournal();
   }
 
   inspect() {
@@ -233,7 +414,7 @@ export class DeepCheckup {
       if (!integer(value?.contextWindow) || value.contextWindow < 512) blockers.push('context-window-unavailable');
       if (typeof value?.dataScope !== 'string' || !value.dataScope || value.dataScope.length > 1000) blockers.push('data-scope-unavailable');
       return { ready: !blockers.length, blockers, model: value?.model ?? null, contextWindow: value?.contextWindow ?? null,
-        fingerprint: digest(value), endpoint: value?.endpoint ?? null, dataScope: value?.dataScope ?? null };
+        ...(value.openCodeGo === true ? { openCodeGo: true } : {}), fingerprint: digest(value), endpoint: value?.endpoint ?? null, dataScope: value?.dataScope ?? null };
     } catch {
       return { ready: false, blockers: ['executor-inspection-failed'], model: null, contextWindow: null, dataScope: null };
     }
@@ -244,9 +425,12 @@ export class DeepCheckup {
     if (!options || typeof options !== 'object' || Array.isArray(options)) return { ok: false, error: 'invalid-options' };
     const capability = this.inspect();
     if (!capability.ready) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null };
+    this.refreshJournal();
     if (this.loadError) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['storage-invalid'] };
+    if (this.pendingFinal) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['storage-unavailable'] };
+    if (this.legacyVersion) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['legacy-owner-unknown'] };
     if (ACTIVE.has(this.run?.state)) return { ok: false, error: 'already-running' };
-    if (this.run?.unsettled) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['previous-usage-unsettled'] };
+    if (this.run?.unsettled && this.run.reviewedAt == null) return { ok: true, ready: false, capability, disclosure: DEEP_DISCLOSURE, plan: null, blockers: ['previous-usage-unsettled'] };
     const groups = options.groups ?? DEEP_GROUPS;
     if (!Array.isArray(groups) || !groups.length || groups.length > DEEP_GROUPS.length || new Set(groups).size !== groups.length || groups.some((group) => !DEEP_GROUPS.includes(group))) return { ok: false, error: 'invalid-groups' };
     const limits = { maxRequests: 25, maxInputTokens: 160000, maxOutputTokens: 16384, maxCostCny: 2, ...options.limits };
@@ -280,7 +464,7 @@ export class DeepCheckup {
 
   start({ planId, accepted, disclosureHash } = {}) {
     if (this.closed) return { ok: false, error: 'world-stopped' };
-    if (ACTIVE.has(this.run?.state)) return { ok: false, error: 'already-running' };
+    if (this.ownedRunId || ACTIVE.has(this.run?.state)) return { ok: false, error: 'already-running' };
     if (accepted !== true) return { ok: false, error: 'consent-required' };
     const plan = this.plan;
     const cap = this.inspect();
@@ -291,17 +475,34 @@ export class DeepCheckup {
     this.run = { schema: 1, id: randomUUID(), method: DEEP_METHOD, state: 'running', reason: null, model: p.model, fingerprint: p.fingerprint,
       startedAt: this.now(), endedAt: null, groups: p.groups, limits: p.limits, totals: p.totals, requests: 0, results: [],
       plannedByGroup: Object.fromEntries(p.groups.map((group) => [group, plan.cases.filter((item) => item.group === group).length])),
-      usage: { inputTokens: 0, outputTokens: 0, costCny: 0, complete: true }, unsettled: null, current: null };
-    if (!this.persist()) { this.run.state = 'failed'; this.run.reason = 'storage-unavailable'; return { ok: false, error: 'storage-unavailable' }; }
+      usage: { inputTokens: 0, outputTokens: 0, billingSources: [], complete: true,
+        ...Object.fromEntries(AMOUNTS.flatMap(([amount, known]) => [[amount, 0], [known, false]])) },
+      unsettled: null, current: null };
+    if (!this.persist()) {
+      this.run.state = 'failed'; this.run.reason = 'storage-unavailable';
+      this.refreshJournal();
+      return { ok: false, error: 'storage-unavailable' };
+    }
+    const runId = this.run.id;
+    this.ownedRunId = runId;
     this.task = this.execute(plan).catch(() => {
-      this.run.state = 'failed'; this.run.reason = 'execution-failed'; this.run.endedAt = this.now(); this.persist();
+      if (this.run.unsettled) {
+        this.run.usage.complete = false;
+        for (const [, flag] of AMOUNTS) this.run.usage[flag] = false;
+      }
+      this.run.state = 'failed'; this.run.reason = 'execution-failed';
+      this.finishRun();
+    }).finally(() => {
+      if (this.ownedRunId === runId) {
+        this.ownedRunId = null;
+        this.task = undefined;
+      }
     });
     return { ok: true, runId: this.run.id };
   }
 
   async execute(plan) {
     let consecutiveFailures = 0;
-    let unsettledCarry = null;
     for (const [index, testCase] of plan.cases.entries()) {
       if (this.run.state !== 'running' || this.closed) break;
       const cap = this.inspect();
@@ -314,14 +515,8 @@ export class DeepCheckup {
       }
       this.run.requests += 1;
       this.run.current = testCase.id;
-      this.run.unsettled = unsettledCarry
-        ? {
-          ...copy(reservation),
-          inputTokens: unsettledCarry.inputTokens + reservation.inputTokens,
-          outputTokens: unsettledCarry.outputTokens + reservation.outputTokens,
-          maxCostCny: unsettledCarry.maxCostCny + reservation.maxCostCny,
-        }
-        : copy(reservation);
+      // An unmetered attempt stops this run, so there is at most one in-flight reservation.
+      this.run.unsettled = copy(reservation);
       if (!this.persist()) {
         this.run.requests -= 1; this.run.unsettled = null; this.run.current = null;
         this.run.reason = 'storage-unavailable'; break;
@@ -334,25 +529,48 @@ export class DeepCheckup {
       try { response = await this.executor.execute({ runId: this.run.id, testCase: copy(testCase), reservation: copy(reservation), signal: this.controller.signal }); }
       catch { response = null; }
       finally { clearTimeout(timer); this.controller = null; }
-      const metered = integer(response?.inputTokens) && integer(response?.outputTokens) && finite(response?.costCny);
-      const exceeded = metered && (response.inputTokens > reservation.inputTokens || response.outputTokens > reservation.outputTokens || response.costCny > reservation.maxCostCny + 1e-8);
+      const costReported = finite(response?.costCny);
+      const metered = integer(response?.inputTokens) && integer(response?.outputTokens)
+        && AMOUNTS.every(([amount]) => response[amount] == null
+          || (finite(response[amount]) && finite(usage[amount] + response[amount])));
+      const exceeded = metered && (response.inputTokens > reservation.inputTokens || response.outputTokens > reservation.outputTokens
+        || (costReported && response.costCny > reservation.maxCostCny + 1e-8));
       const cancelled = this.run.state === 'stopping' || this.closed;
       if (metered) {
-        usage.inputTokens += response.inputTokens; usage.outputTokens += response.outputTokens; usage.costCny += response.costCny;
-        this.run.unsettled = unsettledCarry ? copy(unsettledCarry) : null;
-      } else { usage.complete = false; unsettledCarry = copy(this.run.unsettled); }
+        usage.inputTokens += response.inputTokens; usage.outputTokens += response.outputTokens;
+        // Keep any reported subtotal, but never turn a missing receipt back into a known total.
+        for (const [amount, flag] of AMOUNTS) {
+          const reported = finite(response[amount]) && !(amount === 'costUsd' && response.estimatedCost);
+          if (reported) usage[amount] += response[amount];
+          usage[flag] = reported && (this.run.requests === 1 || usage[flag]);
+        }
+        if (response.estimatedCost === true) usage.estimatedCost = true;
+        if (BILLING_SOURCES.includes(response.billingSource) && !usage.billingSources.includes(response.billingSource)) {
+          usage.billingSources.push(response.billingSource);
+        }
+        this.run.unsettled = null;
+      } else {
+        usage.complete = false;
+        for (const [, flag] of AMOUNTS) usage[flag] = false;
+      }
       let score = { outcome: 'invalid', reason: 'usage-unavailable' };
       if (metered) score = exceeded ? { outcome: 'invalid', reason: 'executor-limit-violation' }
         : response.ok !== true ? { outcome: 'invalid', reason: cancelled ? 'cancelled' : 'request-failed' }
           : timedOut ? { outcome: 'invalid', reason: 'request-timeout' } : scoreDeepCase(testCase, response.text, response.toolCalls ?? []);
-      const caseDetail = typeof response?.detail === 'string' && response.detail.trim() ? response.detail.trim().slice(0, 180) : undefined;
+      const caseDetail = safeDetail(response?.detail, response?.httpStatus);
       this.run.results.push({ id: testCase.id, group: testCase.group, lengthLabel: testCase.lengthLabel ?? null, position: testCase.position ?? null, ...score, ...(caseDetail ? { detail: caseDetail } : {}) });
-      if (caseDetail) this.run.reasonDetail = caseDetail;
+      this.run.reasonDetail = caseDetail;
       const caseIssue = !metered ? 'usage-unavailable'
         : exceeded ? 'executor-limit-violation'
           : timedOut ? 'request-timeout'
             : (response.ok !== true && !cancelled) ? 'request-failed' : null;
-      if (caseIssue && !cancelled) {
+      const statusCode = response?.httpStatus;
+      const providerIssue = statusCode === 401 || statusCode === 403 ? 'provider-auth'
+        : statusCode === 429 ? 'provider-rate-limit'
+          : statusCode >= 500 && statusCode < 600 ? 'provider-server-error' : null;
+      if (!cancelled && (providerIssue || !metered || timedOut)) {
+        this.run.reason = providerIssue ?? (timedOut ? 'request-timeout' : 'usage-unavailable');
+      } else if (caseIssue && !cancelled) {
         consecutiveFailures += 1;
         if (consecutiveFailures >= 3) this.run.reason = caseIssue;
       } else {
@@ -361,25 +579,97 @@ export class DeepCheckup {
       if (!this.persist()) this.run.reason = 'storage-unavailable';
       if (this.run.reason) break;
     }
-    if (!this.run.reason && this.run.state === 'running' && !unsettledCarry) this.run.unsettled = null;
-    this.run.current = null;
     this.run.state = this.run.state === 'stopping' || this.closed ? 'stopped' : this.run.reason ? 'paused' : 'completed';
+    this.finishRun();
+  }
+
+  finishRun() {
+    this.run.current = null;
     this.run.endedAt = this.now();
-    this.persist();
+    this.pendingFinal = !this.persist();
   }
 
   stop(reason = 'user-stopped') {
     if (!this.run || !ACTIVE.has(this.run.state)) return { ok: true, stopped: false };
+    if (this.ownedRunId !== this.run.id) return { ok: false, error: 'storage-changed' };
     this.run.state = 'stopping'; this.run.reason = reason;
     this.controller?.abort();
     this.persist();
     return { ok: true, stopped: true, inFlight: !!this.controller };
   }
 
+  reviewUsage(input) {
+    if (this.closed) return { ok: false, error: 'world-stopped' };
+    if (this.pendingFinal) this.refreshJournal();
+    if (this.pendingFinal) return { ok: false, error: 'storage-unavailable' };
+    const run = this.run;
+    if (this.loadError) return { ok: false, error: 'storage-invalid' };
+    if (input?.acknowledged !== true) return { ok: false, error: 'usage-review-required' };
+    if (this.legacyVersion && input.legacyStoppedVersion !== this.legacyVersion) return { ok: false, error: 'legacy-owner-unknown' };
+    if (!run || input.runId !== run.id || run.reviewedAt != null || this.ownedRunId
+      || (!this.legacyVersion && (!run.unsettled || ACTIVE.has(run.state)))) {
+      return { ok: false, error: 'usage-review-stale' };
+    }
+    this.plan = null;
+    const terminal = this.legacyVersion ? interruptedRun(run, this.now()) : run;
+    const reviewed = terminal.unsettled
+      ? { ...terminal, reviewedAt: this.now(), usage: { ...terminal.usage, complete: false } }
+      : terminal;
+    if (!this.matchesJournal()) return { ok: false, error: 'usage-review-stale' };
+    // Commit only after the receipt and the current journal have both been saved.
+    this.run = reviewed;
+    if (!this.persist()) {
+      this.run = run;
+      return { ok: false, error: 'storage-unavailable' };
+    }
+    this.legacyVersion = null;
+    return { ok: true, runId: reviewed.id };
+  }
+
   open() { this.closed = false; }
   close() { this.stop('world-stopped'); this.closed = true; this.plan = null; }
-  status() { return { ok: true, capability: this.inspect(), memoryScope: deepMemoryScope(), run: copy(this.run), report: deepReport(this.run), storageError: this.storageError, loadError: this.loadError }; }
+  status() {
+    this.refreshJournal();
+    return { ok: true, capability: this.inspect(), suiteCounts: SUITE_COUNTS, memoryScope: deepMemoryScope(),
+      run: copy(this.run), report: deepReport(this.run, null, this.timezone), storageError: this.storageError, loadError: this.loadError,
+      legacyVersion: this.legacyVersion,
+      canStop: !!this.ownedRunId && this.ownedRunId === this.run?.id && this.run.state === 'running' };
+  }
   stateDir() { return this.directory; }
+
+  refreshJournal() {
+    if (this.ownedRunId) return;
+    if (this.save || !this.stateDir()) {
+      if (this.pendingFinal) this.pendingFinal = !this.persist();
+      return;
+    }
+    const { run, version, ownerPid } = this.load();
+    if (this.pendingFinal) {
+      // A transient disk error must not turn this instance into an observer of its
+      // own finished task. Retry only the final snapshot, never the request.
+      if (this.loadError) return;
+      if (version === this.journalVersion) {
+        this.pendingFinal = !this.persist();
+        return;
+      }
+      this.pendingFinal = false;
+    }
+    if (this.journalVersion !== version) this.plan = null;
+    this.run = run;
+    this.journalVersion = version;
+    // Pre-ownership journals may still be in use by an older host. Leave their
+    // bytes alone until the user verifies that it has stopped at this exact snapshot.
+    this.legacyVersion = ACTIVE.has(run?.state) && ownerPid === undefined ? version : null;
+    if (!ACTIVE.has(run?.state) || this.legacyVersion || ownerIsAlive(ownerPid)) return;
+    this.run = interruptedRun(run, this.now());
+    if (!this.persist()) this.run = run;
+  }
+
+  matchesJournal() {
+    if (this.save || !this.stateDir()) return true;
+    const disk = this.load();
+    return !this.loadError && disk.version === this.journalVersion;
+  }
 
   persist() {
     try {
@@ -387,8 +677,18 @@ export class DeepCheckup {
       else if (this.stateDir()) {
         mkdirSync(this.stateDir(), { recursive: true });
         const path = join(this.stateDir(), 'deep-checkup.json');
-        writeFileSync(`${path}.tmp`, JSON.stringify(this.run), { encoding: 'utf8', mode: 0o600 });
-        renameSync(`${path}.tmp`, path);
+        // Compare the entire last committed snapshot while holding the exclusive writer lock.
+        // This also covers every reservation, result, stop and recovery, not just launches.
+        const record = ACTIVE.has(this.run.state) ? { ...this.run, ownerPid: process.pid } : this.run;
+        writeJournalFile(path, record, () => {
+          if (!this.matchesJournal()) throw Error('storage-changed');
+          if (this.run.reviewedAt != null) {
+            const receipt = receiptPath(this.stateDir(), this.run.id);
+            mkdirSync(join(this.stateDir(), 'usage-reviews'), { recursive: true });
+            writeJournalFile(receipt, reviewReceipt(this.run));
+          }
+        });
+        this.journalVersion = digest([JSON.stringify(record), record.reviewedAt]);
       } else throw Error('no-storage');
       this.storageError = false;
       return true;
@@ -396,23 +696,44 @@ export class DeepCheckup {
   }
 
   load() {
-    if (!this.stateDir()) return null;
+    this.loadError = false;
     try {
       const path = join(this.stateDir(), 'deep-checkup.json');
       if (statSync(path).size > 128000) throw Error('invalid-state');
-      const value = JSON.parse(readFileSync(path, 'utf8'));
+      const raw = readFileSync(path, 'utf8');
+      const value = JSON.parse(raw);
       if (value?.schema !== 1 || typeof value.id !== 'string' || !Array.isArray(value.results) || value.results.length > 40
         || !Array.isArray(value.groups) || !value.groups.length || value.groups.length > DEEP_GROUPS.length || value.groups.some((group) => !DEEP_GROUPS.includes(group)) || !value.plannedByGroup
         || !['running', 'stopping', 'stopped', 'completed', 'paused', 'failed', 'interrupted'].includes(value.state)
         || typeof value.model !== 'string' || typeof value.fingerprint !== 'string' || !finite(value.startedAt)
         || !value.totals || !integer(value.totals.requests) || value.totals.requests > 40 || !integer(value.requests) || value.requests > 40
-        || value.groups.some((group) => !integer(value.plannedByGroup[group]))
+        || !matchesSuite(value)
         || value.results.some((row) => typeof row?.id !== 'string' || !DEEP_GROUPS.includes(row.group) || !['pass', 'fail', 'invalid'].includes(row.outcome) || typeof row.reason !== 'string')
         || !value.limits || !integer(value.limits.maxRequests) || !integer(value.limits.maxInputTokens) || !integer(value.limits.maxOutputTokens) || !finite(value.limits.maxCostCny)
-        || !value.usage || typeof value.usage.complete !== 'boolean' || !finite(value.usage.costCny) || !integer(value.usage.inputTokens) || !integer(value.usage.outputTokens)
-        || (value.unsettled != null && (!integer(value.unsettled.inputTokens) || !integer(value.unsettled.outputTokens) || !finite(value.unsettled.maxCostCny)))) throw Error('invalid-state');
-      return Object.fromEntries(['schema', 'id', 'method', 'state', 'reason', 'reasonDetail', 'model', 'fingerprint', 'startedAt', 'endedAt', 'groups', 'limits', 'totals', 'requests', 'results', 'plannedByGroup', 'usage', 'unsettled', 'current']
+        || !value.usage || typeof value.usage.complete !== 'boolean'
+        || !finite(value.usage.costCny) || !integer(value.usage.inputTokens) || !integer(value.usage.outputTokens)
+        || (value.ownerPid !== undefined && (!integer(value.ownerPid) || value.ownerPid < 1 || value.ownerPid > 0x7fffffff))) throw Error('invalid-state');
+      validateAmounts(value.usage);
+      validateAccounting(value);
+      if (value.reviewedAt != null) {
+        if (!finite(value.reviewedAt) || ACTIVE.has(value.state) || !value.unsettled || value.usage.complete) throw Error('invalid-review');
+        // A missing or mismatched receipt must never permit the next run.
+        const receipt = receiptPath(this.stateDir(), value.id);
+        try {
+          if (statSync(receipt).size > 4096 || readFileSync(receipt, 'utf8') !== JSON.stringify(reviewReceipt(value))) {
+            delete value.reviewedAt;
+          }
+        } catch { delete value.reviewedAt; }
+      }
+      value.reasonDetail = safeDetail(value.reasonDetail);
+      for (const row of value.results) row.detail = safeDetail(row.detail);
+      const run = Object.fromEntries(['schema', 'id', 'method', 'state', 'reason', 'reasonDetail', 'model', 'fingerprint', 'startedAt', 'endedAt', 'groups', 'limits', 'totals', 'requests', 'results', 'plannedByGroup', 'usage', 'unsettled', 'current', 'reviewedAt']
         .map((key) => [key, value[key]]));
-    } catch (error) { this.loadError = error?.code !== 'ENOENT'; return null; }
+      // Bind consent to both the exact bytes and the effective (receipt-verified) review.
+      return { run, version: digest([raw, run.reviewedAt]), ownerPid: value.ownerPid };
+    } catch (error) {
+      this.loadError = error?.code !== 'ENOENT' || this.journalVersion !== null;
+      return { run: null, version: this.loadError ? undefined : null };
+    }
   }
 }

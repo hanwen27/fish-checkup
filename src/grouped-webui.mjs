@@ -10,11 +10,11 @@ export function renderQaStrip(qa, { zh = true, title = '', subtitle = '', column
     const value = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
     const node = el('span', `sc-qa-dot sc-qa-dot-${value}`);
     node.setAttribute('role', 'img');
-    node.setAttribute('aria-label', zh ? ({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[value] : value);
+    node.setAttribute('aria-label', zh ? ({ ok: '本项未触发提醒', warn: '留意', bad: '需处理', unknown: '待确认' })[value] : value);
     return node;
   };
   const wrap = el('section', 'sc-qa-wrap');
-  const status = qa?.status ?? ['bad', 'warn', 'ok', 'unknown'].find(value => qa?.items?.some(item => item.status === value));
+  const status = qa?.status ?? ['bad', 'warn', 'unknown', 'ok'].find(value => qa?.items?.some(item => item.status === value));
   const tone = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
   wrap.classList.add(`sc-qa-wrap-${tone}`);
   const head = el('header', 'sc-qa-head');
@@ -165,6 +165,11 @@ export function makeGroupedPanel(baseId, panels) {
   return { async mount(ctx) {
     if (ctx.signal?.aborted) return;
     const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+    // Coopanion binds ctx.invoke to one host panel for its entire lifetime.
+    const location = ctx.root.ownerDocument?.defaultView?.location;
+    const hostPath = ctx.pageId && `#/provider/${encodeURIComponent(ctx.pageId)}/`;
+    const entry = baseId === 'persona' ? 'mental-checkup' : baseId;
+    if (hostPath && location?.hash === `${hostPath}${baseId}?checkupView=${entry}`) remembered = entry;
     const el = (tag, className, text) => {
       const node = document.createElement(tag); node.className = className;
       if (text !== undefined) node.textContent = text;
@@ -189,20 +194,20 @@ export function makeGroupedPanel(baseId, panels) {
         : null;
     const guideTips = baseId === 'hardware'
       ? {
-          hardware: { text: zh ? '先看上方总分与 4 问快诊；遇到报错、耗时或花销异常，按卡片提示点进对应详情。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
-          tokens: { text: zh ? '按天和模型拆解真实 Token 花费与缓存命中率，确认额度主要花在哪里。' : 'Break down daily and per-model token spend and cache hit rates.' },
+          hardware: { text: zh ? '先看上方总分与 4 问快诊。遇到报错、延迟或用量变化，可点开对应卡片查看依据。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
+      tokens: { text: zh ? '查看近期 Token 用量与缓存命中率，留意未上报的部分。' : 'Review recent token usage, cache hits and gaps in reporting.' },
           'memory-coverage': { text: zh ? '查看记忆插件的检索命中、读写覆盖和失效情况，排查“记不住事”的原因。' : 'Inspect memory plugin retrieval hits and coverage to diagnose recall gaps.' },
           'context-fit': { text: zh ? '对照历史消息体积与模型上下文上限，看提示词和对话有没有挤爆窗口。' : 'Compare historical message volume against the model window for headroom.' },
         }
       : baseId === 'persona'
         ? {
             'mental-checkup': {
-              text: zh ? '0 Token 本地初筛：检查人设规则是不是太紧绷、有没有内耗委屈，以及提示词占了多少窗口。' : 'Zero-token local scan of rule tightness, emotional strain, and prompt load.',
+              text: zh ? '本地初筛不调用模型。查看人设约束、笔记中的压力线索和提示词占窗估算。' : 'Local checks use no model calls. Review rules, signs of strain in notes and estimated prompt load.',
               nextKey: 'persona',
               nextLabel: zh ? '去看画像与观察 →' : 'View profile & watch →',
             },
             persona: {
-              text: zh ? '0 Token 本地汇总：人物性格卡 + 近 30 天心情、24H 活跃波浪、近期挂心和口癖变化。' : 'Zero-token summary: persona card, 24h rhythm wave, recent topics, and catchphrases.',
+              text: zh ? '从本地记录查看性格卡、近期情绪、活跃时段和常用表达。各项统计时段见卡片。' : 'Explore the profile, mood, activity hours and frequent phrases. Each card shows its own time range.',
               nextKey: 'mental-checkup',
               nextLabel: zh ? '← 回到心理体检' : '← Back to mental checkup',
             },
@@ -264,7 +269,23 @@ export function makeGroupedPanel(baseId, panels) {
       content.replaceChildren(mountRoot);
       const childCtx = {
         ...ctx, root: mountRoot, signal, toolbarSlot, toolbarActions: actions, helpButton: help,
-        navigate(view) { return select(view); },
+        navigate(view) {
+          if (signal.aborted) return;
+          if (baseId !== 'deep-checkup' || !['hardware', 'mental-checkup'].includes(view)) return select(view);
+          const target = view === 'hardware' ? 'hardware' : 'persona';
+          if (hostPath && location) {
+            location.hash = `${hostPath}${target}?checkupView=${view}`;
+            return;
+          }
+          const label = target === 'hardware' ? (zh ? '运行健康' : 'Operational health') : (zh ? '心理健康' : 'Wellbeing');
+          const message = zh ? `请从顶部打开「${label}」页签。` : `Open the ${label} tab at the top.`;
+          if (ctx.ui?.toast) ctx.ui.toast(message);
+          else {
+            const notice = el('p', 'sc-prose', message);
+            notice.setAttribute('role', 'status');
+            mountRoot.prepend(notice);
+          }
+        },
         async invoke(method, args = []) {
           if (isHelp) method = ({ report: 'methodReport', text: 'methodText', refresh: 'methodRefresh' })[method] ?? method;
           return ctx.invoke(method, args);

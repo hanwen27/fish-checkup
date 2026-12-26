@@ -88,11 +88,12 @@ test('memory retrieval categories preserve aggregate metrics and pass through te
   writeFileSync(join(dir, 'retrieve.jsonl'), [...rows, { at: 'invalid', trigger: 'tool' }, { at: '2027-01-01', trigger: 'tool' }, { at: '2026-10-01', chat: 'group:one' }].map((row) => JSON.stringify(row)).join('\n') + '\n');
   const memory = readMemory(dir, { now: new Date(until) });
   const triggers = {
-    tool: { total: 2, hits: 1, injected: 1, hitRate: .5 },
-    privateAuto: { total: 3, hits: 2, injected: 2, hitRate: 2 / 3 },
-    groupAuto: { total: 2, hits: 1, injected: 1, hitRate: .5 },
+    tool: { total: 2, hits: 1, injected: 1, hitRate: .5, hitSamples: 2, injectedSamples: 1, injectedRate: 1 },
+    privateAuto: { total: 1, hits: 1, injected: 1, hitRate: 1, hitSamples: 1, injectedSamples: 1, injectedRate: 1 },
+    unknown: { total: 2, hits: 1, injected: 1, hitRate: .5, hitSamples: 2, injectedSamples: 2, injectedRate: .5 },
+    groupAuto: { total: 2, hits: 1, injected: 1, hitRate: .5, hitSamples: 2, injectedSamples: 1, injectedRate: 1 },
   };
-  assert.deepEqual(memory.retrieve, { total: 7, hitRate: 4 / 7, injectedRate: 4 / 7, avgMs: 12, avgQueryLen: 4, triggers });
+  assert.deepEqual(memory.retrieve, { total: 7, hitRate: 4 / 7, injectedRate: 4 / 5, hitSamples: 7, injectedSamples: 5, avgMs: 12, avgQueryLen: 4, triggers });
   memory.entries = { total: 9, recent: 0 };
   const telemetry = buildMemoryReport({ memory }).telemetry;
   assert.deepEqual(telemetry.triggers, triggers); assert.equal(telemetry.entriesRecent, 0);
@@ -105,7 +106,7 @@ test('empty retrieval categories keep unknown rates', (t) => {
   const dir = temporary(t);
   writeFileSync(join(dir, 'retrieve.jsonl'), '');
   const retrieval = readMemory(dir, { now: new Date(until) }).retrieve;
-  for (const category of Object.values(retrieval.triggers)) assert.deepEqual(category, { total: 0, hits: 0, injected: 0, hitRate: null });
+  for (const category of Object.values(retrieval.triggers)) assert.deepEqual(category, { total: 0, hits: 0, injected: 0, hitRate: null, hitSamples: 0, injectedSamples: 0, injectedRate: null });
   assert.equal(retrieval.total, 0); assert.equal(retrieval.hitRate, null);
 });
 

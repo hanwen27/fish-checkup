@@ -11,10 +11,55 @@ import { compareAxes, loadQuiz, scoreAnchors } from '../src/quiz.mjs';
 import { sampleRecentActivity } from '../src/recent-fish.mjs';
 import { buildReport, reportToText } from '../src/report.mjs';
 import { calibrate } from '../src/scale.mjs';
+import { buildSummary } from '../src/summary.mjs';
 import { makeToolHandlers, QUIZ_TOOL, REPORT_TOOL, SUBMIT_TOOL } from '../src/tools.mjs';
 
 const sent = (day, text) => ({ mod: 'console', tool: 'console_send', ts: `2026-11-${day}T12:00:00Z`, args: { text } });
 const plugin = (day, tool, result) => ({ mod: 'bilibili-video', tool, ts: `2026-11-${day}T13:00:00Z`, result });
+
+test('headline follows the actual warning even with a high overall score or missing cache data', () => {
+  const dimensions = [
+    { id: 'stability', score: 73.4, weight: .22, state: 'warn' },
+    { id: 'latency', score: 91, weight: .15, state: 'ok' },
+    { id: 'cache', score: null, weight: .18, state: 'unknown' },
+    ...['context', 'handoff', 'memory'].map(id => ({ id, score: 100, weight: .15, state: 'ok' })),
+  ];
+  for (const language of ['zh', 'en']) {
+    const assess = () => buildSummary({ ...summarize(dimensions), dimensions }, language);
+    const first = assess();
+    assert.equal(first.levelKey, 'good');
+    assert.equal(first.tone, 'warm');
+    assert.match(first.stateWord, /稳定性|stability/i);
+    assert.match(first.sentence, /稳定性|stability/i);
+    assert.doesNotMatch(first.sentence, /正常范围|within range/i);
+    assert.match(first.simple.scope, /缓存|cache/i);
+    assert.match(first.simple.overall, /值得|attention|checking/i);
+    const empty = buildSummary({}, language);
+    assert.doesNotMatch(empty.sentence, /一切正常|all clear/i);
+    assert.match(empty.sentence, /数据|records|data/i);
+  }
+  Object.assign(dimensions[0], { score: 96 });
+  Object.assign(dimensions[1], { score: 80 });
+  Object.assign(dimensions[2], { score: 100, state: 'ok' });
+  const high = buildSummary({ ...summarize(dimensions), dimensions });
+  assert.equal(high.levelKey, 'solid');
+  assert.equal(high.top[0].id, 'stability');
+  assert.match(high.stateWord, /稳定性/);
+  assert.doesNotMatch(high.sentence, /正常范围/);
+  dimensions[0].state = 'ok';
+  dimensions[0].delta = -6;
+  const falling = buildSummary({ ...summarize(dimensions), dimensions });
+  assert.match(falling.sentence, /下降.*6/);
+  assert.equal(falling.tone, 'warm');
+  dimensions[0].delta = null;
+  const clear = buildSummary({ ...summarize(dimensions), dimensions });
+  assert.equal(clear.tone, 'calm');
+  dimensions[0].score = null;
+  dimensions[0].state = 'unknown';
+  const partial = buildSummary({ ...summarize(dimensions), dimensions });
+  assert.match(partial.stateWord, /缺|不足|部分/);
+  assert.doesNotMatch(partial.sentence, /一切正常|正常范围/);
+});
 
 test('Activity notes maintain playback, game self-report and wording provenance', () => {
   const activity = sampleRecentActivity([

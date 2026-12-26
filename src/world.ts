@@ -14,7 +14,7 @@ import type {
 } from 'cortico/core/types.ts';
 import type { WorldContext, WorldDefinition } from 'cortico/world.ts';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { loadBotDefaults } from './deployment.mjs';
 
 import { collectAll } from './collect.mjs';
@@ -31,6 +31,7 @@ import { readJsonFile } from './deployment.mjs';
 import { CooperativeCheckup } from './cooperative-checkup.mjs';
 import type { CooperativeHost } from './cooperative-host.ts';
 import { collectPassiveDiagnostics, passiveReportText, buildExtensionDiagnosis } from './passive-diagnostics.mjs';
+import { DEFAULT_HEAVY_PROMPT_PCT, promptThreshold } from './prompt-load.mjs';
 import { buildMentalPack, collectMentalOverview, collectRuntimePromptStats, runMentalDeepScan } from './mental-checkup.mjs';
 import { buildFishWatch } from './fish-watch.mjs';
 import { buildOperationalQa } from './operational-qa.mjs';
@@ -60,7 +61,7 @@ export const CHECKUP_DEFAULTS: Required<CheckupSection> = {
   critGridDefaultOpen: true,
   showFishBagu: true,
   scheduledReminder: false,
-  heavyPromptPct: 15,
+  heavyPromptPct: DEFAULT_HEAVY_PROMPT_PCT,
   qaTone: 'balanced',
 };
 
@@ -103,6 +104,7 @@ export class CheckupWorld implements World {
   private readonly cooperative: CooperativeCheckup;
   private passiveCache: { at: number; report: ReturnType<typeof collectPassiveDiagnostics> } | null = null;
   private passiveInventoryState: unknown = null;
+  private inventoryReadAt = Date.now();
   private activeWebPort: number | null = null;
   private mentalLastResult: unknown = null;
   private mentalBusy = false;
@@ -144,6 +146,7 @@ export class CheckupWorld implements World {
     this.deepExecutor = opts.deepExecutor ?? createBuiltinIsolatedExecutor({ dataDir: this.dataDir, homeDir: this.homeDir, botDir: this.botDir });
     this.deep = new DeepCheckup({
       executor: this.deepExecutor,
+      timezone: this.timezone,
       model: () => this.modelName(),
       contextWindow: () => this.contextWindow(),
       stateDir: this.stateDir(),
@@ -505,12 +508,11 @@ export class CheckupWorld implements World {
   async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
     if (panel === 'hardware' && method === 'operationalQa') {
       const lang = pick(String(args?.[0] ?? 'zh'));
-      if (!this.passiveInventoryState) await this.readHostInventory();
+      const runtimePrompts = await this.readRuntimePrompts();
       const report = this.report(lang);
       const passive = this.passiveReport();
-      const runtimePrompts = await this.readRuntimePrompts();
-      const runtimeStats = collectRuntimePromptStats(runtimePrompts, lang, null, this.readHostContextWindow());
-      const qa = buildOperationalQa({ report, passive, runtimeStats, dynamicExtensions: this.dynamicExtensionNames(), language: lang });
+      const runtimeStats = collectRuntimePromptStats(runtimePrompts, lang, null, this.contextWindow(), report.uiPrefs.heavyPromptPct);
+      const qa = buildOperationalQa({ report, passive, runtimeStats, language: lang });
       return { ok: true, qa };
     }
     if (['hardware', 'persona', 'deep-checkup'].includes(panel) && ['methodReport', 'methodText', 'methodRefresh'].includes(method)) {
@@ -518,10 +520,13 @@ export class CheckupWorld implements World {
     }
     if ((panel === 'hardware' && ['passiveReport', 'passiveText', 'passiveInventory'].includes(method)) || ['tokens', 'memory-coverage', 'context-fit'].includes(panel)) {
       if (method === 'passiveReport') {
-        if (!this.passiveInventoryState || args?.[0] === true) await this.readHostInventory();
+        if (this.inventoryStale() || args?.[0] === true) await this.readHostInventory();
         return { ok: true, report: this.passiveReport(args?.[0] === true) };
       }
-      if (method === 'passiveText') return { ok: true, text: passiveReportText(this.passiveReport()) };
+      if (method === 'passiveText') {
+        if (this.inventoryStale()) await this.readHostInventory();
+        return { ok: true, text: passiveReportText(this.passiveReport()) };
+      }
       if (method === 'passiveInventory') {
         const result = await this.readHostInventory();
         return { ok: result.ok, error: result.error };
@@ -529,14 +534,15 @@ export class CheckupWorld implements World {
       return { ok: false, error: 'unknown-passive-method' };
     }
     if (panel === 'deep-checkup') {
+      if (method === 'agentPack') return this.invoke('hardware', 'agentPack', args);
       if (method === 'deepStatus') {
-        if (!this.passiveInventoryState) await this.readHostInventory();
+        if (this.inventoryStale()) await this.readHostInventory();
         const st = this.deep.status();
         const scope = deepMemoryScope(this.passiveInventoryState);
         return { ...st, memoryScope: scope, ...(st.report ? { report: { ...st.report, memoryScope: scope } } : {}) };
       }
       if (method === 'deepPreflight') {
-        if (!this.passiveInventoryState) await this.readHostInventory();
+        if (this.inventoryStale()) await this.readHostInventory();
         const pf = this.deep.preflight(args?.[0] ?? {});
         return { ...pf, memoryScope: deepMemoryScope(this.passiveInventoryState) };
       }
@@ -545,9 +551,14 @@ export class CheckupWorld implements World {
         return this.deep.start(args?.[0] ?? {});
       }
       if (method === 'deepStop') return this.deep.stop();
+      if (method === 'deepReviewUsage') return this.deep.reviewUsage(args?.[0]);
       if (method === 'deepText') {
-        if (!this.passiveInventoryState) await this.readHostInventory();
-        return { ok: true, text: deepReportText(this.deep.run, this.passiveInventoryState) };
+        if (this.inventoryStale()) await this.readHostInventory();
+        this.deep.refreshJournal();
+        const run = this.deep.run;
+        if (this.deep.loadError) return { ok: false, error: 'storage-invalid' };
+        if (args?.[0] !== undefined && args[0] !== run?.id) return { ok: false, error: 'storage-changed' };
+        return { ok: true, text: deepReportText(run, this.passiveInventoryState, this.timezone) };
       }
       if (method === 'cooperativeStatus') return this.cooperative.status();
       if (method === 'cooperativeInventory') return this.readHostInventory();
@@ -565,10 +576,12 @@ export class CheckupWorld implements World {
     }
     if (method === 'refresh') {
       this.cache = { snapshot: null, at: 0, key: '' };
+      this.passiveInventoryState = null;
+      this.passiveCache = null;
       return { ok: true };
     }
     if (method === 'report') {
-      if (!this.passiveInventoryState) await this.readHostInventory().catch(() => null);
+      if (this.inventoryStale()) await this.readHostInventory().catch(() => null);
       const report = this.report(pick(String(args?.[0] ?? 'zh')));
       if (panel === 'persona' && this.host?.cognition && !('custom' in report.personality.profile) && (report.personality.profile.cues?.length || report.personality.profile.recent.some((row) => !row.empty))) {
         Object.assign(report.personality.profile, { canGenerate: true });
@@ -576,7 +589,6 @@ export class CheckupWorld implements World {
       return { ok: true, report };
     }
     if (panel === 'persona' && method === 'mentalOverview') {
-      if (!this.passiveInventoryState) await this.readHostInventory();
       const lang = pick(String(args?.[0] ?? 'zh'));
       const runtimePrompts = await this.readRuntimePrompts();
       let companionName = '';
@@ -584,7 +596,7 @@ export class CheckupWorld implements World {
         const compCfg = readJsonFile(join(this.homeDir, 'companion', 'config.json'));
         companionName = String(compCfg?.displayName ?? '').trim();
       } catch {}
-      const contextWindow = this.readHostContextWindow();
+      const contextWindow = this.contextWindow();
       const { personality, uiPrefs } = this.report(lang);
       const overview = collectMentalOverview({
         workspaceDir: this.memoryDir,
@@ -594,6 +606,7 @@ export class CheckupWorld implements World {
         runtimePrompts,
         companionName: companionName || undefined,
         contextWindow,
+        heavyPromptPct: uiPrefs.heavyPromptPct,
         personality,
         language: lang,
       });
@@ -617,10 +630,12 @@ export class CheckupWorld implements World {
         runtimePrompts,
         companionName: companionName || this.botName || 'Coo',
         contextWindow: this.contextWindow(),
+        heavyPromptPct: uiPrefs.heavyPromptPct,
         personality,
         language: lang,
       });
       const watch = buildFishWatch({
+        timezone: this.timezone,
         workspaceDir: this.memoryDir,
         snapshot: snap,
         personality,
@@ -696,7 +711,7 @@ export class CheckupWorld implements World {
       return { ok: true, text: reportToText(this.report('zh')) };
     }
     if (method === 'agentPack') {
-      if (!this.passiveInventoryState) await this.readHostInventory().catch(() => null);
+      if (this.inventoryStale()) await this.readHostInventory().catch(() => null);
       const lang = pick(String(args?.[0] ?? 'zh'));
       const r = this.report(lang);
       const passive = this.passiveReport();
@@ -778,13 +793,14 @@ export class CheckupWorld implements World {
     return copy;
   }
 
-  private dynamicExtensionNames(): string[] {
+  // Inventory provides enablement, not evidence of prefix injection.
+  private enabledExtensionNames(): string[] {
     const rows = this.passiveInventoryState?.rows;
     if (!Array.isArray(rows)) return [];
     const seen = new Set<string>();
     const names: string[] = [];
     for (const row of rows as Array<Record<string, unknown>>) {
-      if (row?.enabled === false) continue;
+      if (row?.enabled !== true) continue;
       const id = String(row?.id ?? '').trim();
       const name = String(row?.name ?? '').trim();
       if (id === 'self-checkup' || name === 'cortico-world-self-checkup') continue;
@@ -806,7 +822,7 @@ export class CheckupWorld implements World {
       critGridDefaultOpen: saved?.critGridDefaultOpen ?? this.cfg.critGridDefaultOpen ?? CHECKUP_DEFAULTS.critGridDefaultOpen,
       showFishBagu: saved?.showFishBagu ?? this.cfg.showFishBagu ?? CHECKUP_DEFAULTS.showFishBagu,
       scheduledReminder: saved?.scheduledReminder ?? this.cfg.scheduledReminder ?? CHECKUP_DEFAULTS.scheduledReminder,
-      heavyPromptPct: saved?.heavyPromptPct ?? this.cfg.heavyPromptPct ?? CHECKUP_DEFAULTS.heavyPromptPct,
+      heavyPromptPct: promptThreshold(saved?.heavyPromptPct ?? this.cfg.heavyPromptPct),
       qaTone: saved?.qaTone ?? this.cfg.qaTone ?? CHECKUP_DEFAULTS.qaTone,
     };
   }
@@ -820,7 +836,7 @@ export class CheckupWorld implements World {
       creativeResult: this.quiz.creative ?? null,
       language: lang,
       quizTakenAt: quizResult ? this.quiz.takenAt ?? null : null,
-      dynamicExtensions: this.dynamicExtensionNames(),
+      enabledExtensions: this.enabledExtensionNames(),
       live: {
         phases: this.live.phases,
         backoffs: this.live.backoffs,
@@ -849,24 +865,15 @@ export class CheckupWorld implements World {
     const extensionDiagnosis = buildExtensionDiagnosis({
       inventory: this.passiveInventoryState ?? this.cooperative.status().inventory,
       activity: passive?.activity,
-      dynamicExtensions: this.dynamicExtensionNames(),
     });
     return { ...report, extensionDiagnosis, personality: { ...report.personality, profile: { ...profile, ...followup } }, uiPrefs: this.uiPrefs() };
   }
 
-  private readHostContextWindow(): number | null {
-    let configuredWindow: number | null = null;
-    try {
-      const compCfg = readJsonFile(join(this.homeDir, 'companion', 'config.json'));
-      const configured = Number(compCfg?.context?.maxTokens ?? compCfg?.context?.targetTokens ?? 0);
-      if (Number.isFinite(configured) && configured >= 4096) configuredWindow = configured;
-    } catch {}
-    const hostWindow = Number(this.host?.modelFacts?.contextWindow?.() ?? 0);
-    return Number.isFinite(hostWindow) && hostWindow >= 4096 ? hostWindow : configuredWindow;
-  }
-
   private async readRuntimePrompts(): Promise<{ prompts: unknown[]; worlds: unknown[] } | null> {
-    const port = this.activeWebPort ?? this.configuredWebPort() ?? 17788;
+    // A different instance can take the same port before the report cache expires.
+    await this.readHostInventory();
+    const port = this.activeWebPort;
+    if (port === null) return null;
     try {
       const [pRes, wRes] = await Promise.all([
         fetch(`http://127.0.0.1:${port}/api/prompts`, { signal: AbortSignal.timeout(1500), redirect: 'error' }),
@@ -892,25 +899,46 @@ export class CheckupWorld implements World {
   private async discoverWebPort(): Promise<{ port: number; value: any }> {
     const configured = this.configuredWebPort();
     const primary = configured ?? this.activeWebPort ?? 17788;
+    const localDirs = [join(this.homeDir, 'extensions'), join(dirname(this.homeDir), 'extensions')];
     const request = async (port: number, timeout: number) => {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/api/extensions`, { signal: AbortSignal.timeout(timeout), redirect: 'error' });
-        return response.ok ? await response.json() : null;
+        if (!response.ok) return null;
+        const value: any = await response.json();
+        // Every installation can have self-checkup. Match the host's extensions
+        // root, never the linked package path shared by the two installations.
+        if (value?.dir != null && (typeof value.dir !== 'string' || !value.dir
+          || !localDirs.some(dir => relative(dir, value.dir) === ''))) return null;
+        return value;
       } catch { return null; }
     };
     const identifies = (value: any) => Array.isArray(value?.extensions) && value.extensions.some((entry: any) => entry?.name === 'cortico-world-self-checkup' || entry?.worldId === 'self-checkup');
     const first = await request(primary, 800);
-    if (identifies(first)) { this.activeWebPort = primary; return { port: primary, value: first }; }
+    if (identifies(first)) {
+      // Legacy extension lists can be displayed, but package identity alone
+      // cannot authorize reading a companion's prompts on a shared machine.
+      this.activeWebPort = first.dir ? primary : null;
+      return { port: primary, value: first };
+    }
     if (configured !== null && configured !== 17788) {
-      this.activeWebPort = primary;
+      this.activeWebPort = first?.dir ? primary : null;
       return { port: primary, value: first };
     }
     const candidates = await Promise.all([17788, 17789, 17790, 17791]
       .filter((port) => port !== primary)
       .map(async (port) => ({ port, value: await request(port, 600) })));
-    const match = candidates.find(({ value }) => identifies(value));
-    if (match) { this.activeWebPort = match.port; return match; }
+    const hits = candidates.filter(({ value }) => identifies(value));
+    // Legacy hosts omit dir. Only follow an unambiguous legacy alternative
+    // when the original port also responded using this older format.
+    const match = hits.find(({ value }) => value.dir)
+      ?? (first && !first.dir && hits.length === 1 ? hits[0] : null);
+    if (match) { this.activeWebPort = match.value.dir ? match.port : null; return match; }
+    this.activeWebPort = first?.dir ? primary : null;
     return { port: primary, value: first };
+  }
+
+  private inventoryStale() {
+    return !this.passiveInventoryState || Date.now() - this.inventoryReadAt >= CACHE_TTL_MS;
   }
 
   private async readHostInventory() {
@@ -919,11 +947,19 @@ export class CheckupWorld implements World {
       const { value } = await this.discoverWebPort();
       if (!value) throw Error('inventory-http-failed');
       if (!Array.isArray(value?.extensions)) throw Error('inventory-invalid');
+      let worlds: Record<string, { enabled?: boolean }> | undefined;
+      try { worlds = readJsonFile(join(this.botDir, 'config.json'))?.worlds; } catch { /* configuration unavailable */ }
       inventory = { status: 'ready', detail: '本机宿主 /api/extensions 实时清单', rows: value.extensions
         .filter((item: any) => item && typeof item.name === 'string')
         .map((item: any) => ({ name: item.name, id: item.worldId || item.name, kind: item.kind, version: item.version,
-          enabled: typeof item.loaded === 'boolean' ? item.loaded : null, label: item.label, description: item.description })) };
+          loadFailed: item.state === 'failed',
+          ...(item.state === 'pending-restart' ? { pendingRestart: true, installedVersion: item.installedVersion } : {}),
+          configuredButUnmounted: item.kind === 'world' && item.state === 'loaded' && item.loaded === true
+            && item.enabled === false && typeof item.worldId === 'string' && worlds?.[item.worldId]?.enabled === true,
+          enabled: item.state === 'failed' ? false : typeof item.enabled === 'boolean' ? item.enabled
+            : typeof item.loaded === 'boolean' ? item.loaded : null, label: item.label, description: item.description })) };
     } catch {
+      this.activeWebPort = null;
       const extDirs = [join(this.homeDir, 'extensions'), join(dirname(this.homeDir), 'extensions')];
       let manifest: any = null;
       let owners: any = null;
@@ -945,7 +981,7 @@ export class CheckupWorld implements World {
         for (const name of Object.keys(dependencies)) {
           if (![...rows.values()].some((row) => row.name === name)) rows.set(name, { id: name, name, kind: null, version: null, enabled: null });
         }
-        inventory = { status: 'ready', rows: [...rows.values()], detail: '只读本地安装清单；运行启用状态与实际版本未知' };
+        inventory = { status: 'partial', rows: [...rows.values()], detail: '只读本地安装清单；运行启用状态与实际版本未知' };
       }
     }
     if (!inventory) {
@@ -953,6 +989,7 @@ export class CheckupWorld implements World {
       if (result.ok) inventory = result.inventory;
     }
     this.passiveInventoryState = inventory ?? { status: 'unavailable', rows: [] };
+    this.inventoryReadAt = Date.now();
     this.passiveCache = null;
     return inventory ? { ok: true, inventory, error: undefined } : { ok: false, error: 'inventory-unavailable' };
   }

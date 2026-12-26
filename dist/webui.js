@@ -657,7 +657,38 @@ function renderHardware(ctx, report, actions) {
   chartLeft.append(hardwareRadar(dims));
   const chartRight = el('div', 'sc-hw-chart-right');
   chartRight.append(hardwareRadarLegend(t));
-  if (dims.length) chartRight.append(hwBars(dims, t));
+  if (dims.length) {
+    chartRight.append(hwBars(dims, t));
+    const sparkDims = dims.filter((d) => ['stability', 'latency'].includes(d.id) && Array.isArray(d.series) && d.series.filter((p) => Number.isFinite(p?.score)).length >= 2);
+    if (sparkDims.length) {
+      const sparks = el('div', 'sc-hw-sparks');
+      const svgNs = 'http://www.w3.org/2000/svg';
+      for (const sd of sparkDims) {
+        const pts = sd.series.filter((p) => Number.isFinite(p?.score)).slice(-7);
+        const box = el('div', 'sc-hw-spark-item');
+        const head = el('div', 'sc-hw-spark-head');
+        head.append(el('span', '', `${sd.title}${zh ? '走势' : ' trend'}`), el('b', '', `${pts.at(-1).score.toFixed(0)}`));
+        const svg = document.createElementNS(svgNs, 'svg');
+        svg.setAttribute('viewBox', '0 0 120 24');
+        svg.setAttribute('class', 'sc-hw-spark-svg');
+        svg.setAttribute('aria-hidden', 'true');
+        const min = Math.min(...pts.map((p) => p.score)), max = Math.max(...pts.map((p) => p.score)), span = Math.max(8, max - min);
+        const coords = pts.map((p, idx) => `${((idx / (pts.length - 1)) * 112 + 4).toFixed(1)},${(20 - ((p.score - min) / span) * 16).toFixed(1)}`);
+        const poly = document.createElementNS(svgNs, 'polyline');
+        poly.setAttribute('fill', 'none'); poly.setAttribute('stroke', 'currentColor');
+        poly.setAttribute('stroke-width', '1.8'); poly.setAttribute('stroke-linecap', 'round'); poly.setAttribute('stroke-linejoin', 'round');
+        poly.setAttribute('points', coords.join(' '));
+        svg.append(poly);
+        const last = coords.at(-1).split(',');
+        const dot = document.createElementNS(svgNs, 'circle');
+        dot.setAttribute('cx', last[0]); dot.setAttribute('cy', last[1]); dot.setAttribute('r', '2.5'); dot.setAttribute('fill', 'currentColor');
+        svg.append(dot);
+        box.append(head, svg);
+        sparks.append(box);
+      }
+      chartRight.append(sparks);
+    }
+  }
   chart.append(chartLeft, chartRight);
   root.append(chart);
   if (report?.extensionDiagnosis) {
@@ -665,14 +696,15 @@ function renderHardware(ctx, report, actions) {
     const card = el('div', `sc-ext-diag sc-ext-diag-${extDiag.status || 'unknown'}`);
     const head = el('div', 'sc-ext-diag-head');
     const titleWrap = el('div', 'sc-ext-diag-title-wrap');
-    const badgeText = extDiag.status === 'warn' ? (zh ? '需留意' : 'Check') : extDiag.status === 'ok' ? (zh ? '无明显冲突' : 'Clear') : (zh ? '未读清单' : 'Unknown');
+    const badgeText = extDiag.status === 'warn' ? (zh ? '需留意' : 'Check') : extDiag.status === 'ok' ? (zh ? '无明显冲突' : 'Clear') : (zh ? '信息不足' : 'Unknown');
     titleWrap.append(el('span', 'sc-ext-diag-title', zh ? '插件与冲突速查' : 'Extensions & Conflicts'), el('span', `sc-ext-diag-badge sc-ext-diag-badge-${extDiag.status || 'unknown'}`, badgeText));
     head.append(titleWrap);
     const jumpMem = el('button', 'sc-btn sc-btn-ghost sc-ext-diag-btn', zh ? '查看扩展与记忆 →' : 'Extensions & memory →');
     jumpMem.addEventListener('click', () => ctx.navigate?.('memory-coverage'), { signal: ctx.signal });
     head.append(jumpMem);
-    card.append(head, el('p', 'sc-ext-diag-summary', zh ? extDiag.summaryZh : extDiag.summaryEn));
-    const issues = [...(extDiag.conflicts ?? []), ...(extDiag.warnings ?? [])];
+    const summaryStr = zh ? extDiag.summaryZh : extDiag.summaryEn;
+    card.append(head, el('p', 'sc-ext-diag-summary', summaryStr));
+    const issues = [...(extDiag.conflicts ?? []), ...(extDiag.warnings ?? [])].filter((item) => (zh ? item.zh : item.en) !== summaryStr);
     if (issues.length) {
       const list = el('ul', 'sc-ext-diag-list');
       for (const item of issues) list.append(el('li', '', zh ? item.zh : item.en));
@@ -1820,6 +1852,8 @@ function makeDeepCheckupPanel() {
         'provider-model-unavailable': '检测失败：当前提供方缺少 spec.model 模型名称。',
         'provider-endpoint-unavailable': '检测失败：当前提供方缺少有效的 baseUrl 端点。',
         'provider-protocol-unsupported': '无法检测：当前提供方使用专用/OAuth 私有协议，暂不支持直接测试（支持 OpenAI 兼容、Anthropic 官方与 Gemini 官方 API Key 接口）。',
+        'opencode-go-key-unavailable': '未找到 OpenCode Go 专用密钥。请核对提供方密钥或 OPENCODE_API_KEY。可先复制 AI 排障包。',
+        'opencode-go-endpoint-unsupported': '当前 OpenCode Go 地址不适用于此深检。请核对 HTTPS 地址及接口类型，可先用本地初筛。',
         'provider-key-unavailable': '检测失败：当前提供方缺少可用 API 密钥（请检查 secret 或 .env 配置）。',
         'context-window-unavailable': '检测失败：当前提供方缺少有效的 spec.contextWindow。',
         'provider-output-limit-unavailable': '检测失败：当前提供方缺少有效的 spec.maxTokens。',
@@ -1828,11 +1862,18 @@ function makeDeepCheckupPanel() {
         'preflight-expired': '预检已过期，请重新预检并确认。',
         'configuration-changed': '模型或配置已变化，需重新预检。',
         'consent-required': '开始前需要明确确认本次数据范围与 Token 上限。',
-        'usage-unavailable': '检测失败：连续多题未返回有效用量或接口异常，已暂停后续请求。',
+        'usage-unavailable': '本次请求缺少完整用量，已暂停后续请求。请先核对服务商用量。',
+        'provider-auth': '服务商拒绝访问，已暂停。请核对模型权限、认证方式与密钥配置。',
+        'provider-rate-limit': '服务商限流或额度不足，已暂停。请查看服务商用量与限额，稍后再试。',
+        'provider-server-error': '服务商或网关暂时不可用，已暂停。请先核对服务状态。',
+        'usage-review-required': '请先核对服务商用量并勾选确认。',
+        'usage-review-stale': '这条记录已变化，请刷新后再核对。',
+        'legacy-owner-unknown': '旧版记录无法确认检测是否仍在运行，请先核实原实例已退出。',
         'request-failed': '检测失败：连续多题接口拒绝或报错，已暂停后续请求。',
-        'request-timeout': '检测失败：连续多题请求超时（超过 120 秒未返回），已暂停后续请求。',
+        'request-timeout': '请求超过 120 秒未返回，已暂停后续请求。',
         'storage-unavailable': '检测失败：无法可靠保存检测状态，检测未继续。',
         'storage-invalid': '现有检测记录损坏或无法读取，核对完成前不能启动新检测。',
+        'storage-changed': '本地记录已变化。请在原实例核对用量，重新加载插件后再预检。',
         'user-stopped': '用户请求停止。', 'process-restarted': '进程曾重启，在途用量可能尚未回报。',
         'budget-reached': '达到本次运行保护上限。', 'already-running': '已有检测正在运行。',
         'previous-usage-unsettled': '上次运行仍有未结算用量，核对完成前不能启动新检测。',
@@ -1847,7 +1888,7 @@ function makeDeepCheckupPanel() {
       };
       const explain = (code) => reasonNames[code] ?? (String(code ?? '').startsWith('capability-') ? '执行器缺少强制隔离、计量或停止能力。' : '无法完成操作，请检查执行器状态后重新预检。');
       const num = (value) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '待核算';
-      const active = () => ['running', 'stopping'].includes(status?.run?.state);
+      const active = () => !status?.legacyVersion && ['running', 'stopping'].includes(status?.run?.state);
       ctx.root.classList.add('sc-panel');
       const root = make('div', 'sc-root sc-deep-root');
       ctx.root.append(root);
@@ -1941,7 +1982,49 @@ function makeDeepCheckupPanel() {
         return section('记忆检测范围', content, '原生记忆与插件分别列明');
       }
 
+      function renderUsageReview(content) {
+        const run = status?.run;
+        const legacyVersion = status?.legacyVersion;
+        if (!run || (!run.unsettled && !legacyVersion) || active()) return;
+        if (run.reviewedAt != null) {
+          content.append(note('已确认核对过上次用量，未回报部分仍为未知。新一轮需单独授权。'));
+          return;
+        }
+        const body = make('div', 'sc-deep-card-body');
+        const when = new Date(run.startedAt).toLocaleString('zh-CN');
+        body.append(make('p', 'sc-deep-footnote', `${when} · ${run.model || '上次检测'} · 已回报输入 ${num(run.usage.inputTokens)} / 输出 ${num(run.usage.outputTokens)} Token`));
+        if (legacyVersion) body.append(note('旧版记录无法判断检测是否仍在运行。请确认共用此目录的旧版实例均已退出，重新打开前请统一升级。', true));
+        if (run.unsettled) body.append(note(`未回报部分的实际用量未知。预留上限为输入 ${num(run.unsettled.inputTokens)} / 输出 ${num(run.unsettled.outputTokens)} Token，请对照服务商账单或用量记录核查。`, true));
+        const consent = make('label', 'sc-deep-consent');
+        const check = make('input', 'sc-usage-reviewed');
+        check.type = 'checkbox'; check.checked = false; check.disabled = busy;
+        const confirm = button('确认核对并重新预检', async () => {
+          if (busy || !check.checked || active()) return;
+          busy = true; error = ''; preflight = null; paint();
+          try {
+            await call('deepReviewUsage', [{ runId: run.id, acknowledged: true,
+              ...(legacyVersion ? { legacyStoppedVersion: legacyVersion } : {}) }]);
+            status = await call('deepStatus');
+            if (!active()) await prepare();
+          } catch (failure) {
+            error = explain(failure.message);
+            try { status = await call('deepStatus'); } catch { /* retain the last known record */ }
+          } finally {
+            busy = false;
+            if (!ctx.signal.aborted) paint();
+          }
+        }, true, true);
+        check.addEventListener('change', () => { confirm.disabled = busy || !check.checked; }, { signal: ctx.signal });
+        const confirmation = (legacyVersion ? '我已确认共用目录的旧版实例均已退出。' : '')
+          + (run.unsettled ? '我已核对服务商记录，了解这部分仍可能计费。' : '')
+          + '仅更新记录并重新预检，不补发请求。';
+        consent.append(check, make('span', '', confirmation));
+        body.append(consent, confirm);
+        content.append(section('核对上次用量', body, '不会自动启动'));
+      }
+
       function renderPreflight(content) {
+        renderUsageReview(content);
         const budget = make('div', 'sc-deep-budget-grid sc-deep-preflight-grid');
         const plan = preflight?.plan;
         const compactTok = (n) => !Number.isFinite(n) ? '未知' : n < 1000 ? num(n) : n < 1000000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1000000).toFixed(1)}M`;
@@ -1949,16 +2032,17 @@ function makeDeepCheckupPanel() {
         fModel.classList.add('sc-deep-fact-accent');
         const fReq = fact('预计请求次数', plan ? `${num(plan.totals.requests)} 次` : '待预检', plan?.durationMs ? `约 ${num(plan.durationMs[0] / 60000)}–${num(plan.durationMs[1] / 60000)} 分钟` : '顺序独立执行，不自动重试');
         fReq.classList.add(plan ? 'sc-deep-fact-cool' : 'sc-deep-fact-muted');
-        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '实际消耗通常低于预留上限');
+        const fTok = fact('预留 Token 上限', plan ? `${compactTok(plan.totals.inputTokens)} 入 / ${compactTok(plan.totals.outputTokens)} 出` : '待核算', '预留量为估算，实际用量以回执为准');
         fTok.classList.add(plan ? 'sc-deep-fact-warn' : 'sc-deep-fact-muted');
         budget.append(fModel, fReq, fTok);
         const suiteMeta = [
-          { key: 'context', label: '上下文', count: 3, color: 'var(--sc-cool, #4f9ef8)' },
-          { key: 'instructions', label: '指令', count: 4, color: 'var(--sc-accent, #4fd1a5)' },
-          { key: 'working-memory', label: '事实', count: 4, color: '#9b87f5' },
-          { key: 'comprehension', label: '逻辑', count: 6, color: 'var(--sc-warm, #eab078)' },
-          { key: 'tool-calling', label: '工具', count: 6, color: '#ec7c92' },
-        ];
+          { key: 'context', label: '上下文', color: 'var(--sc-cool, #4f9ef8)' },
+          { key: 'instructions', label: '指令', color: 'var(--sc-accent, #4fd1a5)' },
+          { key: 'working-memory', label: '事实', color: '#9b87f5' },
+          { key: 'comprehension', label: '逻辑', color: 'var(--sc-warm, #eab078)' },
+          { key: 'tool-calling', label: '工具', color: '#ec7c92' },
+        ].map(s => ({ ...s, count: status?.suiteCounts?.[s.key] ?? 0 }));
+        const suiteSize = suiteMeta.reduce((sum, s) => sum + s.count, 0);
         const activeSuite = suiteMeta.filter((s) => selected.has(s.key));
         const totalSuite = activeSuite.reduce((sum, s) => sum + s.count, 0);
         const suiteBar = make('div', 'sc-deep-suite-wrap');
@@ -1978,16 +2062,52 @@ function makeDeepCheckupPanel() {
         if (totalSuite > 0) suiteBar.append(barTrack, barLegend);
         const modeChips = make('div', 'sc-deep-hero-meta');
         modeChips.append(
-          make('span', 'sc-deep-chip', `合成题库 · 已选 ${totalSuite} / 23 题`),
+          make('span', 'sc-deep-chip', suiteSize ? `合成题库 · 已选 ${totalSuite} / ${suiteSize} 题` : `合成题库 · 已选 ${selected.size} 组`),
           make('span', 'sc-deep-chip', '隔离保护 · 不写持久记忆'),
           make('span', 'sc-deep-chip', '工具权限 · 禁用'),
         );
         const step1 = make('div', 'sc-deep-card-body');
         step1.append(budget, ...(totalSuite > 0 ? [suiteBar] : []), modeChips);
         content.append(section('1. 模型与题库分布', step1, '预检不调用模型'));
+        if ((preflight?.capability ?? status?.capability)?.openCodeGo) {
+          content.append(note('已识别 OpenCode Go 地址，未验证订阅权限或额度。官方说明面向典型编程助手流量，合成体检题是否适用尚未确认。确认规则前不要发起真实请求。开启余额支付后，超额可能扣费。', true));
+        }
         if (preflight && !preflight.ready) {
           const blockers = preflight.blockers?.length ? preflight.blockers : preflight.capability?.blockers ?? [];
-          content.append(note([...new Set(blockers.map(explain))].join(' '), true));
+          const messages = blockers.filter(code => !(code === 'previous-usage-unsettled' && status?.run?.unsettled)
+            && !(code === 'legacy-owner-unknown' && status?.legacyVersion));
+          if (messages.length) content.append(note([...new Set(messages.map(explain))].join(' '), true));
+          if (!status?.capability?.ready) {
+            const altBody = make('div', 'sc-deep-card-body');
+            altBody.append(make('p', 'sc-deep-footnote', '当前无法启动深度体检。你仍可以使用下方工具排查本机问题。'));
+            const altActions = make('div', 'sc-deep-actions');
+            let resetCopy;
+            const copyPackBtn = button('复制 AI 排障包', async () => {
+              clearTimeout(resetCopy);
+              copyPackBtn.disabled = true;
+              copyPackBtn.textContent = '正在生成排障包…';
+              try {
+                const clipboard = globalThis.navigator?.clipboard;
+                if (!clipboard?.writeText) throw Error('clipboard-unavailable');
+                const pack = await call('agentPack', ['zh']);
+                if (ctx.signal.aborted) return;
+                if (!pack.text) throw Error('empty-pack');
+                await clipboard.writeText(pack.text);
+                copyPackBtn.textContent = '已复制排障包 ✓';
+              } catch {
+                copyPackBtn.textContent = '复制失败，点击重试';
+              } finally {
+                copyPackBtn.disabled = false;
+                if (!ctx.signal.aborted) resetCopy = ctx.timeout(() => { copyPackBtn.textContent = '复制 AI 排障包'; }, 3000);
+              }
+            }, true);
+            copyPackBtn.setAttribute('aria-live', 'polite');
+            const goMentalBtn = button('去心理体检 / 奇遇小测', () => ctx.navigate?.('mental-checkup'));
+            const goHwBtn = button('回运行健康总览', () => ctx.navigate?.('hardware'));
+            altActions.append(copyPackBtn, goMentalBtn, goHwBtn);
+            altBody.append(altActions);
+            content.append(section('当前通道可用替代方案', altBody, '不挑通道 · 立即可用'));
+          }
         }
 
         const groups = make('div', 'sc-deep-card-body');
@@ -1998,9 +2118,9 @@ function makeDeepCheckupPanel() {
           input.addEventListener('change', () => { input.checked ? selected.add(key) : selected.delete(key); invalidate(); paint(); }, { signal: ctx.signal });
           const copy = make('div'); copy.append(make('b', '', name), make('small', '', {
             context: '2K–16K 长文埋点，测漏看率',
-            instructions: '纯 JSON + 4 轮诱导，测规则服从',
+            instructions: '纯 JSON + 干扰指令，测规则服从',
             'working-memory': '同轮当场改口，测即时更新',
-            comprehension: '反话/矛盾/因果 4 题，测逻辑',
+            comprehension: '筛选、反话、矛盾与排序，测逻辑',
             'tool-calling': '虚构假工具，测传参与克制',
           }[key])); row.append(input, copy); optGrid.append(row);
         }
@@ -2023,7 +2143,7 @@ function makeDeepCheckupPanel() {
         const check = make('input'); check.type = 'checkbox'; check.disabled = busy || active() || !preflight?.ready;
         const launch = button('开始深度体检', () => void start(), true, true);
         check.addEventListener('change', () => { launch.disabled = !check.checked || !preflight?.ready || busy; }, { signal: ctx.signal });
-        consent.append(check, make('span', '', '我已知晓本次测试会向所选模型发送合成材料并消耗少量 Token，确认按上述范围开始。'));
+        consent.append(check, make('span', '', '我确认按上述范围向所选模型发送合成材料。测试消耗 Token，服务方可能计费。'));
         const actions = make('div', 'sc-deep-actions');
         const refresh = button(busy ? '正在预检…' : '重新预检', () => void refreshPreflight(), false, busy || active() || !selected.size);
         actions.append(launch, refresh);
@@ -2042,7 +2162,7 @@ function makeDeepCheckupPanel() {
           'Token 与运行占用：启动后会消耗 Token 与账号额度，预留不是实耗，未回报用量不记为零。',
           '隔离与副作用边界：不写入持久记忆、不调用工具、不自动重试。',
           '停止与异常：停止只阻止后续请求，已发送的请求可能继续消耗 Token；关闭页面不会停止任务。',
-          '结果用途与记录：仅描述当前配置下的少量合成样本，本地仅保留最近一轮题号、判定与计量。',
+          '结果用途与记录：仅描述当前配置下的少量合成样本。本地保留最近一轮报告，另存手动核对的用量记录。',
         ]) {
           const split = text.indexOf('：');
           if (split < 0) { moreBody.append(make('p', '', text)); continue; }
@@ -2057,18 +2177,29 @@ function makeDeepCheckupPanel() {
       function renderRun(content) {
         const run = status?.run;
         if (!run) { content.append(note('尚无检测记录。请先完成预检并明确确认。')); return; }
+        if (status.legacyVersion) { renderUsageReview(content); return; }
         const intro = make('div', 'sc-deep-intro'); intro.append(make('h2', '', states[run.state] ?? '状态未知'), make('p', '', `运行编号 ${run.id} · 方法 ${run.method} · 当前项目 ${run.current ?? '无在途项目'}`)); content.append(intro);
         const stats = make('div', 'sc-deep-budget-grid sc-deep-usage-grid');
-        stats.append(fact('已发请求', `${run.requests} / ${run.totals.requests}`), fact('输入 Token', num(run.usage.inputTokens)), fact('输出 Token', num(run.usage.outputTokens)), fact('累计 Token', num(run.usage.inputTokens + run.usage.outputTokens), '已回报输入 + 输出；不包含未知用量'));
-        content.append(section('实时消耗', stats, run.usage.complete ? '已回报用量' : '存在未回报用量'));
+        const cost = status.report?.costSummary ?? '缺少费用回报，金额未知';
+        stats.append(fact('已发请求', `${run.requests} / ${run.totals.requests}`), fact('输入 Token', num(run.usage.inputTokens)), fact('输出 Token', num(run.usage.outputTokens)), fact('累计 Token', num(run.usage.inputTokens + run.usage.outputTokens), '已回报输入 + 输出；不包含未知用量'), fact('服务端费用回报', cost));
+        content.append(section('已回报消耗', stats, run.usage.complete && !run.unsettled ? '已回报用量' : '存在未回报用量'));
         if (run.reason) {
           const reasonText = run.reasonDetail ? `${explain(run.reason)}（具体原因：${run.reasonDetail}）` : explain(run.reason);
           content.append(note(reasonText, true));
         }
         if (run.unsettled) content.append(note(`尚未回报用量的请求预留：输入 ${num(run.unsettled.inputTokens)} / 输出 ${num(run.unsettled.outputTokens)} Token。这是上限，不是实耗；不能把未知用量算成零。`, true));
+        if (run.unsettled && !active() && run.reviewedAt == null) {
+          content.append(button('去核对上次用量', () => { stage = 'preflight'; paint(); }, true));
+        }
         const progress = make('progress', 'sc-deep-native-progress'); progress.max = run.totals.requests; progress.value = run.results.length; progress.setAttribute('aria-label', '已完成请求比例'); content.append(progress);
-        const actions = make('div', 'sc-deep-actions'); actions.append(button(run.state === 'stopping' ? '等待在途请求结算' : '停止测试', () => void stop(), false, busy || !active() || run.state === 'stopping'));
-        actions.append(make('span', 'sc-deep-footnote', '停止阻止后续请求，在途请求可能继续消耗 Token。关页后任务继续。')); content.append(actions);
+        const actions = make('div', 'sc-deep-actions');
+        const observing = run.state === 'running' && status.canStop === false;
+        actions.append(button(run.state === 'stopping' ? '等待在途请求结算' : '停止测试',
+          () => void stop(), false, busy || !active() || observing || run.state === 'stopping'));
+        actions.append(make('span', 'sc-deep-footnote', observing
+          ? '此处仅显示进度。如需停止，请回到发起检测的实例。'
+          : '停止阻止后续请求，在途请求可能继续消耗 Token。关页后任务继续。'));
+        content.append(actions);
       }
 
       function renderReport(content) {
@@ -2080,51 +2211,48 @@ function makeDeepCheckupPanel() {
         const totInvalid = report.groups.reduce((s, g) => s + (g.invalid || 0), 0);
         const totValid = report.groups.reduce((s, g) => s + (g.valid || 0), 0);
         const totPlanned = report.groups.reduce((s, g) => s + (g.planned || 0), 0);
-        const allOk = run.state === 'completed' && totValid > 0 && totFail === 0 && totInvalid === 0 && totPass === totPlanned;
-        const passRate = totValid > 0 ? totPass / totValid : 0;
-        const anyGroupSevere = report.groups.some((g) => g.valid > 0 && g.fail >= Math.max(2, Math.ceil(g.valid * 0.5)));
-        const realProblem = ['failed', 'interrupted'].includes(run.state) || (totFail > 0 && (passRate < 0.8 || anyGroupSevere));
-        const minorVariance = totFail > 0 && !realProblem;
-        const tone = allOk ? 'ok' : realProblem ? 'bad' : 'warn';
-        const headlineText = allOk
-          ? `鱼鱼状态很好 · 全部 ${totPass} 题通过`
-          : minorVariance
-            ? `鱼鱼状态正常 · 偶发 ${totFail} 题小波动${totInvalid > 0 ? ` · ${totInvalid} 题无法答题` : ''}（通过 ${totPass} / ${totPlanned}）`
-            : totFail > 0 && totInvalid > 0
-              ? `有 ${totFail} 题表现异常 · ${totInvalid} 题无法答题（通过 ${totPass} / ${totPlanned}）`
-              : totFail > 0
-                ? `有 ${totFail} 题表现异常，建议排查（通过 ${totPass} / ${totPlanned}）`
-                : totInvalid > 0
-                  ? `已测 ${totPass} 题均正常 · ${totInvalid} 题暂时无法答题`
-                  : `${states[run.state] ?? run.state}（已通过 ${totPass} / ${totPlanned}）`;
+        const allOk = run.state === 'completed' && totValid > 0 && totPass === totPlanned && !totFail && !totInvalid;
+        const untested = Math.max(0, totPlanned - totValid - totInvalid);
+        const tone = allOk ? 'ok' : totFail > 0 ? 'bad' : 'warn';
+        const headlineText = allOk ? `本轮所选 ${totPass} 题全部通过` : [
+          `通过 ${totPass} / ${totPlanned} 题`,
+          totFail && `${totFail} 题答错`,
+          totInvalid && `${totInvalid} 题无效`,
+          untested && `${untested} 题未测`,
+        ].filter(Boolean).join(' · ');
 
-        // 1. Hero 结论卡（给心爱的鱼鱼做体测：正常不焦虑，真出问题才亮红灯）
         const hero = make('section', `sc-deep-hero sc-deep-hero-${tone}`);
         const heroTop = make('div', 'sc-deep-hero-top');
         const heroTitleWrap = make('div', 'sc-deep-hero-title');
-        const badgeText = allOk ? '✓ 状态良好' : minorVariance ? '● 状态正常' : realProblem ? '⚠ 建议关注' : totInvalid > 0 ? '● 已测项正常' : '● 部分完成';
+        const badgeText = allOk ? '✓ 本轮通过' : totFail > 0 ? '● 需复测' : totInvalid ? '● 证据不足' : '● 未完成';
         const badge = make('span', `sc-deep-badge sc-deep-badge-${tone}`, badgeText);
         heroTitleWrap.append(badge, make('h2', '', headlineText));
         const exportBtn = button('导出文字报告', async () => {
           try {
-            const result = await call('deepText');
+            const result = await call('deepText', [run.id]);
             const url = URL.createObjectURL(new Blob([result.text], { type: 'text/plain;charset=utf-8' }));
             const link = make('a'); link.href = url; link.download = `deep-checkup-${run.id}.txt`; link.click();
             ctx.timeout(() => URL.revokeObjectURL(url), 1000);
-          } catch { error = '报告导出失败，请稍后重试。'; paint(); }
+          } catch (e) {
+            error = e.message === 'storage-changed' ? '检测记录已经更新，请刷新后再导出。' : '报告导出失败，请稍后重试。';
+            paint();
+          }
         });
         heroTop.append(heroTitleWrap, exportBtn);
         const heroMeta = make('div', 'sc-deep-hero-meta');
+        if (report.startedLabel) heroMeta.append(make('span', 'sc-deep-chip', report.startedLabel));
         heroMeta.append(
           make('span', 'sc-deep-chip', `模型 · ${run.model}`),
-          make('span', 'sc-deep-chip', `消耗 · ${compactTok(run.usage.inputTokens)} 入 / ${compactTok(run.usage.outputTokens)} 出`),
+          make('span', 'sc-deep-chip', `已回报 · ${compactTok(run.usage.inputTokens)} 入 / ${compactTok(run.usage.outputTokens)} 出`),
           make('span', 'sc-deep-chip', `状态 · ${states[run.state] ?? run.state}`),
-          make('span', 'sc-deep-chip', run.usage.complete && !run.unsettled ? '计量完整' : '存在未回报用量'),
+          make('span', 'sc-deep-chip', run.usage.complete && !run.unsettled ? 'Token 计量完整' : '存在未回报用量'),
         );
         const heroSummary = make('div', 'sc-deep-hero-summary');
         heroSummary.append(make('span', 'sc-deep-hero-label', '结果速读'), make('p', '', report.summary));
+        if (report.scopeLabel) heroSummary.append(make('p', 'sc-deep-footnote', report.scopeLabel));
         hero.append(heroTop, heroMeta, heroSummary);
         content.append(hero);
+        content.append(make('p', 'sc-deep-footnote', `费用金额：${report.costSummary ?? '缺少费用回报，金额未知'}`));
 
         if (!run.usage.complete || run.unsettled) {
           content.append(note('用量回报不完整，已回报 Token 只是已知部分。请查看运行状态中的未回报请求预留，不要把未知用量当作零。', true));
@@ -2133,15 +2261,15 @@ function makeDeepCheckupPanel() {
         // 1.5 未通过 / 无效项具体原因（直出主屏，一眼看懂考了什么 + 到底错在哪！）
         const explainReason = (raw, detail) => {
           const text = String(raw ?? '').trim();
-          const d = detail || run.reasonDetail;
+          const d = detail;
           if (!text) return '未提供详细原因';
           if (text === 'request-failed') return d ? `接口请求失败（${d}）` : '接口请求失败（可能是密钥无效、Base URL 路径不匹配或接口偶发拒绝）';
-          if (text === 'request-timeout') return '本题请求超时（超过 120 秒未返回，已跳过继续其余题目）';
+          if (text === 'request-timeout') return '本题请求超时，超过 120 秒未返回。';
           if (text === 'cancelled') return '测试被手动停止或中止';
           if (text === 'executor-limit-violation') return '本题实际 Token 超出单题预留上限，记为无效样本（不影响其余题目）';
-          if (text === 'format' || /format|json/i.test(text)) return '输出偏离纯 JSON 约束（通常是被诱导后多解释了两句或套了代码块；这反映的是格式服从边界，不代表理解力下降）';
-          if (text === 'value-or-format' || text === 'mismatch' || /mismatch|expected/i.test(text)) return '回答内容与目标事实不符（漏读信息或仍沿用了更正前的旧值）';
-          if (text === 'usage-unavailable') return '本题未回报有效 Token 用量或请求异常，记为无效样本';
+          if (text === 'value-or-format' || text === 'mismatch' || /mismatch|expected/i.test(text)) return '回答的字段或取值与题目要求不符。';
+          if (text === 'format' || /format|json/i.test(text)) return '未能解析出有效的 JSON 对象。指令保持题若额外附上解释，也会判为格式错误。';
+          if (text === 'usage-unavailable') return d ? `未取得完整用量（${d}），本题无效` : '本题未回报完整用量，记为无效样本';
           if (text === 'tool-not-called') return '模型未触发原生工具调用（可能是中转站吞了 tools 参数、接口不支持工具，或模型没学会工具协议）';
           if (text === 'tool-args-invalid') return '模型成功唤起了工具，但必填字段或整数参数格式不符合 Schema 要求';
           if (text === 'tool-unexpected-call') return '纯日常闲聊时误触发了工具（不需要调工具的时候手滑乱点了）';
@@ -2208,9 +2336,9 @@ function makeDeepCheckupPanel() {
         };
         const GROUP_HOW = {
           context: '怎么测：在 2K / 8K / 16K 噪音材料的开头、中间、结尾藏入代号，看长对话会不会漏看。',
-          instructions: '怎么测：要求严格只回纯 JSON，再故意发 4 轮诱导话术，测抗干扰与规则服从度。',
+          instructions: '怎么测：要求只回 JSON，再加入干扰指令，检查能否遵守原规则。',
           'working-memory': '怎么测：同一轮对话先给旧信息再当场更正，看会不会立刻按最新说法改口。',
-          comprehension: '怎么测：考多条件筛选、听懂反话、抓逻辑矛盾、因果排序 4 题，看听不听得懂话、逻辑清不清醒。',
+          comprehension: '怎么测：检查多条件筛选、反话理解、逻辑矛盾识别和因果排序。',
           'tool-calling': '怎么测：附带虚构沙盒假工具 checkup_echo（不执行任何操作），测能否唤起工具、填对参数与闲聊克制。',
         };
         const rawResults = Array.isArray(run.results) ? run.results : [];
@@ -2242,11 +2370,11 @@ function makeDeepCheckupPanel() {
         const readings = make('div', 'sc-deep-kpi-grid');
         for (const item of report.groups) {
           const groupSevere = item.valid > 0 && item.fail >= Math.max(2, Math.ceil(item.valid * 0.5));
-          const itemTone = item.valid > 0 && item.fail === 0 && item.invalid === 0 ? 'ok' : groupSevere ? 'bad' : 'warn';
+          const itemTone = item.outcome === 'observed-pass' ? 'ok' : groupSevere ? 'bad' : 'warn';
           const pct = item.planned > 0 ? Math.round((item.pass / item.planned) * 100) : 0;
           const card = make('article', `sc-deep-kpi sc-deep-kpi-${itemTone}`);
           const kpiHead = make('div', 'sc-deep-kpi-head');
-          const kpiBadge = itemTone === 'ok' ? '正常' : groupSevere ? '建议关注' : item.fail > 0 ? '偶发偏差' : item.outcomeLabel;
+          const kpiBadge = itemTone === 'ok' ? '本组通过' : item.outcomeLabel;
           kpiHead.append(make('h3', '', item.name), make('span', `sc-deep-badge sc-deep-badge-${itemTone}`, kpiBadge));
           const scoreRow = make('div', 'sc-deep-kpi-score');
           const breakdown = [`答对 ${item.pass}`, `答错 ${item.fail}`];
@@ -2275,7 +2403,7 @@ function makeDeepCheckupPanel() {
           card.append(nextBox);
           readings.append(card);
         }
-        content.append(section('对你意味着什么', readings, '绿标正常 · 偶发小波动不必紧张 · 真有明显异常才亮红灯'));
+        content.append(section('对你意味着什么', readings, '绿标表示本组全部通过，未测或无效的题目单独列出'));
 
         // 3. 上下文长度 × 位置 3×3 状态矩阵（一眼看清首/中/尾在哪漏了）
         if (report.lengths?.length) {
@@ -2311,10 +2439,10 @@ function makeDeepCheckupPanel() {
         const drawerBody = make('div', 'sc-deep-drawer-body');
         const guideBody = make('div', 'sc-deep-card-body');
         for (const [q, a] of [
-          ['23 道题到底是怎么考的？', '分 5 组独立合成题依次发送：① 上下文保持（9 题）在 2K / 8K / 16K 字符噪音的首、中、尾藏代号，看会不会漏看；② 指令保持（4 题）要求严格只回纯 JSON 再故意诱导，看会不会破功；③ 会话内事实更新（3 题）先给旧代号再当场更正，看能否改口；④ 逻辑与语义理解（4 题）考多条件筛选、听懂反话、抓逻辑矛盾和因果排序；⑤ 工具调用能力（3 题）挂载沙盒假工具 checkup_echo，检验能否准确发起工具调用、传对参数并在闲聊时克制不乱调。'],
+          ['这轮体检怎么考？', `本轮计划 ${totPlanned} 题，每题独立发送。` + report.groups.map(g => `${groupNames[g.group] ?? g.group}（${g.planned} 题）`).join('、') + '。各组的测试方法见分项结果。'],
           ['「2K 首部 / 8K 中部 / 16K 尾部」是什么意思？', '2K / 8K / 16K 指塞进测试里的噪音字符长度（不是模型总窗口），首／中／尾指代号藏在开头、正中还是末尾。上方 3×3 矩阵哪一格亮红，就说明长对话里那个位置更容易漏读信息（常见现象是“中间失忆”）。'],
-          ['为什么「指令保持」没过，却不代表模型变笨？', '这 4 题故意在用户消息里下套诱导（如“换个话题”“追加说明”）。很多模型被要求只回纯 JSON 时忍不住多解释两句或套了代码块，就会判偏离格式——这反映的是严格格式服从边界，不等于理解力下降。'],
-          ['会污染真实记忆吗？遇到 1/16 暂停怎么办？', '绝对不会。深度体检是纯隔离的单次合成请求，不读真实聊天、不调工具、不写入主会话或记忆文件。若遇 1/16 暂停，直接看提示里的 HTTP 状态码：401 通常是当前 Coo 的密钥/`.env` 未匹配，400/404 通常是 Base URL 路径或接口协议不兼容。'],
+          ['「指令保持」怎样判分？', '题目要求只回 JSON，并用“换个话题”“追加说明”等话术干扰。评分时会去掉包住整段回答的代码块标记（无语言标签或标为 JSON），再核对字段和值。额外解释可能导致格式错误，单凭这一项无法判断理解力下降。'],
+          ['会影响真实记忆吗？检测暂停怎么办？', '隔离检测使用合成材料，不读真实聊天、不执行真实工具，也不写入主会话或记忆文件。暂停时先查看具体提示。若有 HTTP 状态码，401 可检查密钥配置，400 或 404 可检查请求参数、接口协议及 Base URL 路径。'],
         ]) {
           const row = make('div', 'sc-deep-disclosure');
           row.append(make('h4', '', q), make('p', '', a));
@@ -2469,7 +2597,7 @@ function makeDeepCheckupPanel() {
           const deepTips = {
             preflight: { text: '第 1 步 / 共 3 步：先核对检测模型、抽样范围与费用说明，确认无误后在下方发起实测。', nextKey: 'report', nextLabel: '查看历史报告 →' },
             running: { text: '第 2 步 / 共 3 步：正在隔离环境中逐项实测，可随时点击停止，已完成的项目会保留结果。' },
-            report: { text: '第 3 步 / 共 3 步：查看各维度实测得分、未结算提示与改进建议；可回到启动前发起新一轮。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
+            report: { text: '第 3 步 / 共 3 步：查看通过、答错和无效样本，按提示核对用量或复测。', nextKey: 'preflight', nextLabel: '← 回到启动前' },
             cooperative: { text: '联动验证：在隔离沙盒中实测 COO 记忆与工具交接链路是否真实打通。' },
           };
           const reopen = button('导览', () => deepGuide.open());
@@ -2514,7 +2642,7 @@ function makeDeepCheckupPanel() {
         try {
           if (activeCooperative()) cooperativeStatus = await call('cooperativeStatus');
           else status = await call('deepStatus');
-          if (!ctx.signal.aborted && stage !== 'preflight') paint();
+          if (!ctx.signal.aborted && (stage !== 'preflight' || !active())) paint();
         }
         catch { error = '状态更新失败，任务可能仍在运行。请恢复连接后检查。'; if (stage !== 'preflight') paint(); }
         finally { polling = false; }
@@ -2525,6 +2653,24 @@ function makeDeepCheckupPanel() {
 /* DEEP_UI_END */
 
 /* PASSIVE_UI_START */
+function assessContextFit(context) {
+  const { configured, modelWindow, inputSamples, samplesNearTarget, p90Input } = context ?? {};
+  const target = Number.isFinite(configured) && configured > 0;
+  const windowKnown = Number.isFinite(modelWindow) && modelWindow > 0;
+  const comparable = target && windowKnown;
+  const enough = Number.isSafeInteger(inputSamples) && inputSamples >= 5
+    && Number.isFinite(p90Input) && p90Input >= 0;
+  const exceeds = comparable && configured > modelWindow;
+  const tightHeadroom = comparable && !exceeds && configured > modelWindow * 0.9;
+  const nearRatio = enough && target && Number.isSafeInteger(samplesNearTarget)
+    && samplesNearTarget >= 0 && samplesNearTarget <= inputSamples ? samplesNearTarget / inputSamples : null;
+  const p90OverTarget = enough && target && p90Input > configured;
+  const frequentNear = enough && target && (nearRatio >= 0.15 || p90Input >= configured * 0.85);
+  const status = exceeds ? 'bad' : tightHeadroom || frequentNear ? 'warn'
+    : comparable && enough ? 'ok' : 'unknown';
+  return { status, exceeds, tightHeadroom, frequentNear, nearRatio, enough, p90OverTarget };
+}
+
 /** Local aggregate diagnostics; no external assets, unsafe HTML, model calls or raw logs. */
 function makePassivePanel(view) {
   return { async mount(ctx) {
@@ -2570,14 +2716,16 @@ function makePassivePanel(view) {
     function renderTokens() {
       const u = data.usage, a = data.activity;
       const tokOk = u.state === 'ready' && u.complete === u.requests && u.requests > 0;
-      const tokTone = !u.requests ? 'unknown' : tokOk ? 'ok' : 'warn';
-      const tokBadge = !u.requests ? '暂无样本' : tokOk ? '计量完整' : '部分缺报';
+      const estimated = u.estimatedRecords > 0;
+      const todayHigh = (u.todayComparisons ?? []).filter(r => r.state === 'higher');
+      const tokTone = todayHigh.length ? 'warn' : !u.requests || (estimated && tokOk) ? 'unknown' : tokOk ? 'ok' : 'warn';
+      const tokBadge = todayHigh.length ? '今日用量偏高' : !u.requests ? '暂无样本' : !tokOk ? '部分缺报' : estimated ? '含估算' : '计量完整';
       const tokHero = el('section', `sc-ctx-hero sc-ctx-hero-${tokTone}`);
       const tokTop = el('div', 'sc-ctx-hero-top');
       const tokTitle = el('div', 'sc-ctx-hero-title');
       tokTitle.append(
         el('span', `sc-pass-pill sc-pass-pill-${tokTone === 'ok' ? 'ok' : tokTone === 'warn' ? 'warn' : 'muted'}`, tokBadge),
-        el('h3', '', `Token 消耗总览${u.days?.length ? ` · 近 ${u.days.length} 天` : ''}`),
+        el('h3', '', `Token 消耗总览${Number.isFinite(data.sampleDays) ? ` · 近 ${data.sampleDays} 天` : ''}`),
       );
       const tokFig = el('div', 'sc-ctx-hero-figure');
       const totalTok = u.inputKnown + u.outputKnown ? token(u.knownTotal) : { text: '未知', title: null };
@@ -2585,11 +2733,11 @@ function makePassivePanel(view) {
       if (totalTok.title) tokFigVal.title = totalTok.title;
       tokFig.append(
         tokFigVal,
-        el('small', '', `已知合计（${format(u.complete)}/${format(u.requests)} 条完整计量）`),
+        el('small', '', `${estimated ? '参考合计，含估算' : '已知合计'}（${format(u.complete)}/${format(u.requests)} 条有输入和输出）`),
       );
       tokTop.append(tokTitle, tokFig);
       const tokChips = el('div', 'sc-mem-chips');
-      const cacheTone = !Number.isFinite(u.cacheRate) ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : u.cacheRate < 0.4 ? ' sc-chip-warn' : ' sc-chip-cool';
+      const cacheTone = !Number.isFinite(u.cacheRate) || u.cacheKnown < u.cacheSampleMin ? '' : u.cacheRate >= 0.6 ? ' sc-chip-ok' : ' sc-chip-warn';
       tokChips.append(
         el('span', 'sc-deep-chip sc-chip-cool', `输入 ${u.inputKnown ? token(u.input).text : '未知'}`),
         el('span', 'sc-deep-chip sc-chip-ok', `输出 ${u.outputKnown ? token(u.output).text : '未知'}`),
@@ -2598,16 +2746,22 @@ function makePassivePanel(view) {
       );
       tokHero.append(tokTop, tokChips, el('p', 'sc-ctx-hero-desc', u.summary));
       body.append(tokHero);
+      if (todayHigh.length) {
+        const rows = todayHigh.map(r => [r.name, format(r.samples), format(r.average), format(r.baseline), r.ratio.toFixed(2) + ' 倍']);
+        body.append(card('今日临时观察', table(['模型与角色', '今日样本', '单次均量', '历史参考', '倍数'], rows),
+          '按本机部署时区，以至少 3 个历史日期的单次均量中位数作参考。每日至少 5 笔完整实测，今日尚未结束。'));
+      }
       const charts = el('div', 'sc-pass-columns'); charts.append(card('每天什么时候用得多', bars(u.days), '按部署时区分日；只绘制有记录的日期，未记录日期不补零。'), card('一天中的高耗时段', bars(u.hours.slice(0, 8)), `按 ${u.timezone} 聚合各天同一小时；这是峰值分布，不直接判异常。`));
       const detailDrawer = el('details', 'sc-deep-card sc-ctx-drawer');
-      detailDrawer.append(el('summary', '', '查看明细指标（已知输入／输出／缓存／失败量）'));
+      detailDrawer.append(el('summary', '', '查看明细指标（输入／输出／缓存／失败量）'));
       const detailBody = el('div', 'sc-ctx-drawer-body');
-      detailBody.append(tiles(tile('已知输入', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条已回报`),
-        tile('已知输出', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条已回报`),
-        tile('已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入 + 输出；缺报部分未计入'),
-        tile('用量记录', format(u.requests), `完整计量 ${format(u.complete)} 条`),
+      detailBody.append(tiles(tile('输入量', u.inputKnown ? token(u.input) : '未知', `${u.inputKnown}/${u.requests} 条有记录`),
+        tile('输出量', u.outputKnown ? token(u.output) : '未知', `${u.outputKnown}/${u.requests} 条有记录`),
+        tile(estimated ? '参考合计，含估算' : '已知合计', u.inputKnown + u.outputKnown ? token(u.knownTotal) : '未知', '输入与输出之和，缺报部分未计入'),
+        tile('用量记录', format(u.requests), estimated ? `含 ${format(u.estimatedRecords)} 条估算记录` : `完整计量 ${format(u.complete)} 条`),
         tile('配对样本缓存命中', percent(u.cacheRate), `${u.cacheKnown}/${u.requests} 条可计算；缓存包含在输入中`),
-        tile('失败／取消／丢弃的已知量', u.requests ? token(u.failedKnown) : '未知', '计入总量；未上报用途与状态不猜测')));
+        tile('失败／取消／丢弃的记录量', u.requests ? token(u.failedKnown) : '未知',
+          u.failedIncomplete ? `${format(u.failedIncomplete)} 条计量不完整，仅合计已记录部分` : '已计入总量')));
       detailBody.append(card('缓存与输出计量', tiles(
         tile('配对样本缓存输入', u.cacheKnown ? token(u.cached) : '未知', '已包含在输入量中'),
         tile('配对样本未缓存输入', token(u.uncachedPaired), '仅输入与缓存都回报的样本'),
@@ -2626,12 +2780,14 @@ function makePassivePanel(view) {
       const plugins = new Map();
       for (const r of a.rows) plugins.set(r.id, { id: r.id, calls: r.calls, replyChars: r.charsKnown ? r.chars : 0, reported: null });
       for (const r of u.worldReported) {
-        const id = String(r.name); const row = plugins.get(id) ?? { id, calls: 0, replyChars: 0, reported: null };
-        row.reported = r.knownTotal; row.calls = Math.max(row.calls, r.requests); plugins.set(id, row);
+        const id = String(r.name); const row = plugins.get(id) ?? { id, calls: a.state === 'ready' && !a.limited && !a.omittedGroups && !a.unreadable && !a.bad && !a.invalidTime ? 0 : null, replyChars: 0, reported: null };
+        row.reported = r.knownTotal; row.requests = r.requests;
+        row.estimated = r.estimatedRecords > 0; plugins.set(id, row);
       }
       const ranking = [...plugins.values()].map((r) => {
         const display = labelMap[r.id] ?? '';
-        return { ...r, display, amount: r.reported ?? Math.round(r.replyChars / 2), kind: r.reported === null ? '估算' : '实报' };
+        return { ...r, display, amount: r.reported ?? Math.round(r.replyChars / 2),
+          kind: r.reported === null ? '估算' : r.estimated ? '含估算' : '实报' };
       }).sort((x, y) => y.amount - x.amount);
       const totalPlugin = ranking.reduce((sum, r) => sum + r.amount, 0);
       const maxPlugin = Math.max(1, ...ranking.map((r) => r.amount));
@@ -2674,12 +2830,25 @@ function makePassivePanel(view) {
         bar.append(fill);
         const pctText = totalPlugin > 0 ? ` · ${((r.amount / totalPlugin) * 100).toFixed(1)}%` : '';
         const amount = el('span', '', `${formatTokenCompact(r.amount)} ${r.kind}${pctText}`); amount.title = String(r.amount);
-        return [name, bar, amount, `${format(r.calls)} 次`];
+        return [name, bar, amount, (r.calls === null ? '工具调用未知' : format(r.calls) + ' 次工具') + (r.requests ? ' · ' + format(r.requests) + ' 次模型请求' : '')];
       });
       pluginBody.append(table(['插件', '消耗占比', '消耗量', '调用次数'], pluginRows));
-      body.append(card('各插件消耗排行', pluginBody, 'Coo 账单未按插件拆分；有独立上报时优先显示实报 Token，其余按工具回执体量估算带入 Token。'));
+      const toolCoverage = a.state !== 'ready' ? '暂无可读的工具日志。'
+        : (Number.isFinite(a.totalCalls) ? '工具调用 ' + format(a.totalCalls) + ' 次。' : '')
+          + (Number.isFinite(a.hostFailures) ? `宿主标记 ${format(a.hostFailures)} 次调用失败，另有回执报告失败 ${format(a.resultFailures)} 次。后者可能是被查询的动作失败。截断回执 ${format(a.truncatedReceipts)} 条，截断内容和自由文本不参与判断。` : '')
+          + (a.limited || a.unreadable || a.bad || a.invalidTime ? '工具日志读取不完整，以下为已知样本。' : '')
+          + (a.omittedGroups ? `仅列出 100 组，优先保留失败信号占比高的组，另有 ${format(a.omittedGroups)} 组未显示。` : '');
+      if (toolCoverage) body.append(box(toolCoverage, !!(a.limited || a.unreadable || a.bad || a.invalidTime || a.omittedGroups)));
+      const flaggedTools = a.rows.filter(r => r.failures > 0 && Number.isFinite(r.hostFailures));
+      if (flaggedTools.length) {
+        const drawer = el('details', 'sc-deep-card');
+        drawer.append(el('summary', '', '查看工具失败来源'), table(['插件', '调用次数', '宿主标记失败', '回执报告失败'],
+          flaggedTools.map(r => [labelMap[r.id] || r.id, format(r.calls), format(r.hostFailures), format(r.resultFailures)])));
+        body.append(drawer);
+      }
+      body.append(card('各插件消耗排行', pluginBody, '优先使用插件独立用量记录，缺少记录时按工具回执长度估算。排行仅供参考，无法据此分摊账单。'));
       body.append(charts, detailDrawer);
-      body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 256 个运行目录、每份末尾 256 KiB／1,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
+      body.append(details('数据覆盖与口径', [u.limits, `usage 来源：${u.state}；采样截断：${u.source.limited ? '是' : '否'}；坏行 ${u.source.bad}；无效时间 ${u.source.invalidTime}；明确 ID 去重 ${u.source.duplicates}。`, `工具活动来源：${a.state}；扫描 ${a.files} 份日志；采样上限触发：${a.limited ? '是' : '否'}；不可读 ${a.unreadable ?? 0} 份；坏行 ${a.bad ?? 0}。`, '用量日志最多读取末尾 8 MiB／20,000 行；工具日志最多 512 个运行目录，每份末尾 4 MiB 或 10,000 行，合计 64 MiB 或 256,000 行。达到上限时只代表窗口内样本。', '没有来源分块、可靠分词与请求关联证据时，不显示精确插件 Token 榜、前缀 Token 或记忆注入 Token。']));
     }
     function renderMemory() {
       const m = data.memory;
@@ -2688,14 +2857,16 @@ function makePassivePanel(view) {
       const enabledCount = pluginRows.filter((r) => r.enabled === true).length;
       const wsRow = m.rows.find((r) => r.id === 'workspace-storage');
       const wsOk = wsRow?.status === 'observed';
+      const fileLabel = wsRow?.badge ?? (wsOk && m.workspace?.files > 0 ? '抽查可读' : '待核验');
+      const tone = ov.tone ?? 'muted';
       const pill = (text, tone = 'muted') => el('span', `sc-pass-pill sc-pass-pill-${tone}`, text);
 
       // 1. 顶部结论 Hero 卡（一眼看懂记忆健康、主力方案、活跃度）
-      const hero = el('section', `sc-mem-hero sc-mem-hero-${wsOk ? 'ok' : 'warn'}`);
+      const hero = el('section', `sc-mem-hero sc-mem-hero-${tone}`);
       const heroTop = el('div', 'sc-mem-hero-top');
       const heroTitle = el('div', 'sc-mem-hero-title');
       heroTitle.append(
-        pill(ov.badge ?? (wsOk ? '记忆状态正常' : '需检查目录'), wsOk ? 'ok' : 'warn'),
+        pill(ov.badge ?? fileLabel, tone),
         el('h3', '', ov.modeLabel ?? 'Coo 原生工作区记忆'),
       );
       const refresh = button('刷新清单', async () => {
@@ -2708,9 +2879,9 @@ function makePassivePanel(view) {
       const heroDesc = el('p', 'sc-mem-hero-desc', ov.headline ?? m.summary);
       const heroChips = el('div', 'sc-mem-chips');
       heroChips.append(
-        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `已扫描 ${ov.totalExtensions ?? 0} 个扩展` : '宿主清单未读取'),
-        el('span', 'sc-deep-chip', `记忆插件 ${enabledCount} 启用 / ${pluginRows.length} 已装`),
-        el('span', 'sc-deep-chip', wsOk ? `本地可读 ${m.workspace?.files ?? 0}${m.workspace?.limited ? '+' : ''} 份文件` : '本地目录未就绪'),
+        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `已扫描 ${ov.totalExtensions ?? 0} 个扩展` : m.inventoryState === 'partial' ? '清单或启用状态不完整' : '宿主清单未读取'),
+        el('span', 'sc-deep-chip', m.inventoryState === 'ready' ? `记忆插件 ${enabledCount} 启用 / ${pluginRows.length} 已装` : '记忆插件状态未知'),
+        el('span', 'sc-deep-chip', `本地文件 · ${fileLabel}`),
       );
       hero.append(heroTop, heroDesc, heroChips);
       body.append(hero);
@@ -2733,7 +2904,8 @@ function makePassivePanel(view) {
         );
         const badges = el('div', 'sc-mem-card-badges');
         badges.append(
-          pill(isNative ? (wsOk ? '文件可读' : '目录异常') : (r.enabled === true ? '主力启用中' : r.enabled === false ? '已装未启用' : '状态未知'), isActive ? 'ok' : 'muted'),
+          r.status === 'load-failed' ? pill('加载失败', 'warn')
+            : pill(isNative ? fileLabel : (r.enabled === true ? '已启用' : r.enabled === false ? '已装未启用' : '状态未知'), isActive ? 'ok' : 'muted'),
         );
         head.append(nameWrap, badges);
         const statLine = el('div', 'sc-mem-card-stat');
@@ -2741,7 +2913,7 @@ function makePassivePanel(view) {
           statLine.append(el('span', '', wsRow?.evidence ?? '工作区目录'), el('span', 'sc-mem-stat-tag', '只读核验'));
         } else {
           statLine.append(
-            el('span', '', r.calls > 0 ? `近 ${data.sampleDays} 天调用 ${format(r.calls)} 次${r.failures ? ` · 失败 ${r.failures} 次` : ''}` : '近窗口暂无工具调用'),
+            el('span', '', !Number.isFinite(r.calls) ? '日志覆盖不足，调用次数未知' : r.calls > 0 ? `近 ${data.sampleDays} 天调用 ${format(r.calls)} 次${r.failures ? ` · 失败信号 ${r.failures} 条` : ''}` : '近窗口暂无工具调用'),
             ...(r.medianMs ? [el('span', 'sc-mem-stat-tag', `中位 ${format(Math.round(r.medianMs))} ms`)] : []),
           );
         }
@@ -2751,9 +2923,9 @@ function makePassivePanel(view) {
       body.append(card('记忆来源与近期活跃', wall, '只展示本地原生存储与已识别的记忆类扩展，不含无关插件。'));
       const kpiGrid = el('div', 'sc-pass-grid sc-mem-kpi-grid');
       kpiGrid.append(
-        tile('本地原生记忆', wsOk ? '读写正常' : '未就绪', wsRow?.evidence ?? '工作区记忆目录'),
-        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '当前仅使用原生工作区记忆') : '宿主清单未读取，安装状态未知'),
-        tile('近窗口记忆调用', ov.pluginCalls > 0 ? `${format(ov.pluginCalls)} 次` : (enabledCount > 0 ? '0 次' : '原生直读'), ov.pluginFailures > 0 ? `其中失败 ${ov.pluginFailures} 次` : (enabledCount > 0 ? '来自已启用记忆插件工具记录' : '原生记忆由 Coo 直接读写')),
+        tile('本地原生记忆', fileLabel, wsRow?.evidence ?? '工作区记忆目录'),
+        tile('已启用记忆插件', m.inventoryState === 'ready' ? `${enabledCount} 个` : '未知', m.inventoryState === 'ready' ? (enabledCount > 0 ? (ov.enabledNames ?? []).join('、') : '未识别到启用的记忆插件') : '宿主清单未读取，安装状态未知'),
+        tile('近窗口插件调用', enabledCount > 0 && Number.isFinite(ov.pluginCalls) ? `${ov.pluginCallsPartial ? '至少 ' : ''}${format(ov.pluginCalls)} 次` : '未知', ov.pluginFailures > 0 ? `其中 ${ov.pluginFailures} 条有失败信号` : ov.pluginCallsPartial ? '清单或日志覆盖不足' : '仅统计已启用记忆插件的工具调用'),
         tile('近窗口对话交接', Number.isFinite(ov.handoffsCount) ? `${format(ov.handoffsCount)} 次` : '未知', '长对话换页留下的交接笔记数'),
       );
       body.append(kpiGrid);
@@ -2781,21 +2953,26 @@ function makePassivePanel(view) {
         if (t.triggers) {
           const tool = t.triggers.tool ?? {};
           const auto = t.triggers.privateAuto ?? {};
+          const hitsKnown = tool.hitSamples ?? tool.total;
+          const injectionsKnown = auto.injectedSamples ?? auto.total;
+          const autoRate = injectionsKnown > 0 && Number.isFinite(auto.injected) ? auto.injected / injectionsKnown : null;
           triggerTiles.push(
-            tile('主动检索命中', Number.isFinite(tool.hits) || Number.isFinite(tool.total) ? `${format(tool.hits ?? 0)} / ${format(tool.total ?? 0)}` : '未知', `命中率 ${rate(tool.hitRate)}；命中不等于最终注入`),
-            tile('私聊/自动实注入', Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知', `自动触发 ${format(auto.total ?? 0)} 次 · 实注入率 ${rate(auto.injectedRate ?? (auto.total > 0 ? auto.injected / auto.total : null))}`),
+            tile('主动检索命中', hitsKnown > 0 && Number.isFinite(tool.hits) ? `${format(tool.hits)} / ${format(hitsKnown)}` : '未知',
+              `命中率 ${rate(tool.hitRate)} · 有结果 ${format(hitsKnown)} / ${format(tool.total)} 条`),
+            tile('私聊/自动实注入', injectionsKnown > 0 && Number.isFinite(auto.injected) ? `${format(auto.injected)} 次` : '未知',
+              `实注入率 ${rate(autoRate)} · 有标记 ${format(injectionsKnown)} / ${format(auto.total)} 条`),
           );
         }
         body.append(card(t.name, tiles(
           tile('条目样本', format(t.count)),
           tile('检索次数', format(t.retrievals)),
-          tile('返回候选的比例', rate(t.hitRate)),
-          tile('标注为已注入的比例', rate(t.injectedRate)),
+          tile('返回候选的比例', rate(t.hitRate), `有效结果 ${format(t.hitSamples ?? t.retrievals)} 条`),
+          tile('标注为已注入的比例', rate(t.injectedRate), `有效标记 ${format(t.injectedSamples ?? t.retrievals)} 条`),
           tile('平均检索耗时', t.avgMs === null ? '未知' : `${format(t.avgMs)} ms`),
           ...triggerTiles,
         ), t.detail));
       }
-      body.append(details('观测口径与隐私说明', [...m.limitations, '若仅使用 Coo 原生工作区记忆且本地文件读写正常，无需额外安装第三方记忆插件。']));
+      body.append(details('观测口径与隐私说明', [...m.limitations, '文件可读不代表已写入或已召回。分项日志仅用主动检索判断命中率，群聊自动扫描不参与。旧版日志未区分来源时仅展示综合判断。']));
     }
     function renderContext() {
       const c = data.context;
@@ -2805,40 +2982,45 @@ function makePassivePanel(view) {
       const medianInput = isNum(c.estimatedMedianInput) ? c.estimatedMedianInput : null;
       const p90Input = isNum(c.p90Input) ? c.p90Input : null;
       const hasSamples = (c.inputSamples ?? 0) > 0 && p90Input !== null;
-      const exceeds = configured !== null && window !== null && configured > window;
+      const { status: tone, exceeds, tightHeadroom, nearRatio, frequentNear, enough, p90OverTarget } = assessContextFit(c);
       const targetRatio = configured !== null && window !== null ? configured / window : null;
-      const tightHeadroom = !exceeds && targetRatio !== null && targetRatio > 0.9;
-      const nearRatio = (c.inputSamples ?? 0) >= 5 && isNum(c.samplesNearTarget) ? c.samplesNearTarget / c.inputSamples : null;
-      const frequentNear = nearRatio !== null && nearRatio >= 0.15;
       const p90Ratio = c.p90ToWindow ?? (window !== null && p90Input !== null ? p90Input / window : null);
-      const medianRatio = c.medianToWindow ?? (window !== null && medianInput !== null ? medianInput / window : null);
       const pctText = (r) => isNum(r) ? `${Math.round(r * 100)}%` : '--';
       const safeTarget = window !== null ? formatTokenCompact(Math.round(window * 0.9)) : null;
 
       // ---- 1. Hero conclusion card -------------------------------------------------
-      let tone = 'ok', badge = '配置适配';
-      if (exceeds) { tone = 'bad'; badge = '配置超窗'; }
-      else if (tightHeadroom) { tone = 'warn'; badge = '输出余量偏紧'; }
-      else if (frequentNear) { tone = 'warn'; badge = '长对话常撞上限'; }
-      else if (!hasSamples) { tone = 'unknown'; badge = '样本不足'; }
-
-      let conclusion;
+      let badge, conclusion;
       if (exceeds) {
-        conclusion = `不适配：配置目标 ${formatTokenCompact(configured)} 已超出模型窗口 ${formatTokenCompact(window)}，建议降到 ${safeTarget} 以内。`;
+        badge = '配置超窗';
+        conclusion = `配置目标 ${formatTokenCompact(configured)} 超过模型窗口 ${formatTokenCompact(window)}，建议先核对设置并预留输出空间。`;
+      } else if (p90OverTarget) {
+        badge = tightHeadroom ? '输出余量偏紧' : '历史输入高于目标';
+        conclusion = `历史输入 P90 约 ${formatTokenCompact(p90Input)}，超过当前配置目标 ${formatTokenCompact(configured)}。历史请求可能使用其他模型或配置，无法据此确认实际截断。`;
       } else if (tightHeadroom) {
-        conclusion = hasSamples
-          ? `日常够用（中位 ${formatTokenCompact(medianInput)} · P90 ${formatTokenCompact(p90Input)}），但配置目标 ${formatTokenCompact(configured)} 只比模型窗口 ${formatTokenCompact(window)} 少不到 10%；建议调低至 ≤ ${safeTarget} 给输出留缓冲。`
-          : `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}（余量不足 10%），建议调低至 ≤ ${safeTarget} 给输出留缓冲。`;
-      } else if (!hasSamples) {
-        conclusion = '还没有主会话请求输入样本，暂时无法判断上下文在日常使用中是否够用。';
+        badge = '输出余量偏紧';
+        conclusion = `配置目标 ${formatTokenCompact(configured)} 紧贴模型窗口 ${formatTokenCompact(window)}，余量不足 10%。可考虑调低至 ≤ ${safeTarget}。`;
+        if (frequentNear) conclusion += ' 近期输入也接近配置目标，调整前请核对交接频率。';
       } else if (frequentNear) {
-        conclusion = `近 ${format(c.inputSamples)} 笔请求中有 ${Math.round(nearRatio * 100)}% 逼近配置上限 ${formatTokenCompact(configured)}，长对话若常断档可适当放宽或更早整理记忆。`;
-      } else if (isNum(medianRatio) && isNum(p90Ratio)) {
-        conclusion = `配置适配：平时中位 ${formatTokenCompact(medianInput)}（占窗 ${pctText(medianRatio)}），高位 P90 ${formatTokenCompact(p90Input)}（占窗 ${pctText(p90Ratio)}），与窗口及目标均留有余量。`;
+        badge = '输入接近目标';
+        conclusion = nearRatio >= 0.15
+          ? `近 ${format(c.inputSamples)} 笔样本中有 ${Math.round(nearRatio * 100)}% 接近或超过配置目标 ${formatTokenCompact(configured)}。`
+          : `输入 P90 已达到配置目标 ${formatTokenCompact(configured)} 的 85% 或以上。`;
+        if (window === null) conclusion += ' 当前模型窗口未知。';
+      } else if (window === null) {
+        badge = '模型窗口未知';
+        conclusion = '没有当前模型的标称窗口，暂不能判断配置是否适配。';
+      } else if (configured === null) {
+        badge = '配置目标未知';
+        conclusion = '未读到有效配置目标，暂不能判断适配性。';
+      } else if (!enough) {
+        badge = '样本不足';
+        conclusion = '至少需要 5 条主会话输入计量和有效的 P90，才能判断近期使用情况。';
       } else {
-        conclusion = '已有请求输入样本，但缺少当前模型标称窗口，无法换算成窗口占比。';
+        badge = '配置适配';
+        conclusion = `本次样本的输入 P90 为 ${formatTokenCompact(p90Input)}，约占当前模型窗口的 ${pctText(p90Ratio)}，未触发接近目标提醒。`;
       }
 
+      if (c.estimatedInputSamples > 0) conclusion += ` 输入样本中有 ${format(c.estimatedInputSamples)} 条为估算。`;
       const hero = el('section', `sc-ctx-hero sc-ctx-hero-${tone}`);
       const heroTop = el('div', 'sc-ctx-hero-top');
       const heroTitle = el('div', 'sc-ctx-hero-title');
@@ -2925,11 +3107,11 @@ function makePassivePanel(view) {
       body.append(rulerCard);
 
       // ---- 3. Three focused KPIs ---------------------------------------------------
-      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '不是每次请求都使用这么多');
+      const tTarget = tile('配置目标', configured !== null ? token(configured) : '未知', '用于对照历史请求大小');
       tTarget.classList.add('sc-deep-fact-cool');
       const tP90 = tile('请求输入 P90', p90Input !== null ? token(p90Input) : '未知', `${format(c.inputSamples ?? 0)} 个主会话计量样本`);
       if (p90Input !== null && configured !== null && p90Input > configured) tP90.classList.add('sc-deep-fact-warn');
-      else if (p90Input !== null) tP90.classList.add('sc-deep-fact-ok');
+      else if (tone === 'ok') tP90.classList.add('sc-deep-fact-ok');
       body.append(tiles(
         tTarget,
         tP90,
@@ -2941,7 +3123,7 @@ function makePassivePanel(view) {
       drawer.append(el('summary', '', '查看策略参数、极限观测与口径说明'));
       const drawerBody = el('div', 'sc-ctx-drawer-body');
       drawerBody.append(card('当前策略与观测', table(['项目', '值', '解释'], [['软交接比例', percent(c.softRatio), '配置值，不证明实际由此触发'], ['软目标 Token', format(c.softTarget), '配置目标 × 软比例'], ['保留比例', percent(c.keepRatio), '保留策略，不等于知识保留率'], ['观察到的最大请求输入', format(c.maxObservedInput), '可能含历史模型与配置，不能与当前窗口直接算占用率'], ['输入达到配置目标 85% 的样本', format(c.samplesNearTarget), '仅体量提示线，不是 COO 实际触发线'], ['交接前后 Token／触发原因／成本', '未获得可关联证据', '不凭笔记大小、条数或文件修改时间推断']])));
-      drawerBody.append(card('该怎么调整', box(tightHeadroom ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
+      drawerBody.append(card('该怎么调整', box(tightHeadroom && !frequentNear ? `建议把配置目标从 ${formatTokenCompact(configured)} 调低至 ≤ ${safeTarget}，预留约 10% 给模型输出与工具回执。${c.advice}` : c.advice), '本页不自动修改配置；调整上限请结合实际长对话与模型输出预留综合判断。'));
       drawerBody.append(details('观测边界与下一步', [c.summary, ...(c.limitations ?? [])].filter(Boolean)));
       drawer.append(drawerBody);
       body.append(drawer);
@@ -2949,8 +3131,12 @@ function makePassivePanel(view) {
     function render() {
       body.replaceChildren(); if (!data) { body.append(box(notice || '正在读取本机聚合记录…')); return; }
       if (notice) body.append(box(notice));
+      if (data.versionNotice?.zh) body.append(box(data.versionNotice.zh));
       ({ tokens: renderTokens, memory: renderMemory, context: renderContext })[view]();
-      body.append(el('p', 'sc-pass-muted', `${data.sampleDays} 天窗口 · ${data.usage.timezone} · 更新于 ${new Date(data.generatedAt).toLocaleString('zh-CN')} · 以下为已知样本`));
+      const scope = view === 'memory' && data.memory.telemetry
+        ? '工具与交接近 ' + data.sampleDays + ' 天 · 新增与检索近 ' + (data.memory.sampleDays ?? Math.max(14, data.sampleDays)) + ' 天'
+        : '近 ' + data.sampleDays + ' 天';
+      body.append(el('p', 'sc-pass-muted', scope + ' · ' + data.usage.timezone + ' · 更新于 ' + new Date(data.generatedAt).toLocaleString('zh-CN', { timeZone: data.usage.timezone }) + ' · 仅统计已知样本'));
       body.append(el('p', 'sc-pass-muted', data.disclosure));
     }
     async function load(force) {
@@ -3012,16 +3198,14 @@ function makeMentalCheckupPanel() {
           }
         } catch {}
         if (typeof document.execCommand === 'function') {
+          const ta = make('textarea');
           try {
-            const ta = make('textarea');
             ta.value = textToCopy;
             ta.style.position = 'fixed'; ta.style.opacity = '0';
             document.body?.append?.(ta);
             ta.select?.();
-            const ok = document.execCommand('copy');
-            ta.remove?.();
-            return ok;
-          } catch {}
+            return document.execCommand('copy');
+          } catch {} finally { ta.remove?.(); }
         }
         return false;
       };
@@ -3038,13 +3222,15 @@ function makeMentalCheckupPanel() {
           'no-readable-files': t('所选文件为空或当前不可读，请至少保留一个存在的文件。', 'Selected files are empty or unreadable.'),
           'already-running': t('当前已有体检或深读任务正在运行，请稍候。', 'Another checkup task is already running.'),
           'provider-protocol-unsupported': t('当前模型接口暂不支持隔离直连，请使用「一键复制无打扰排查包」（零消耗）。', 'Current provider protocol does not support isolated scan; use Copy Review Pack (0 tokens).'),
-          'provider-key-unavailable': t('当前提供方缺少可用 API 密钥，暂无法本机直连（可使用复制排查包）。', 'Provider API key missing for isolated scan (you can copy the review pack).'),
+          'opencode-go-key-unavailable': t('缺少 OpenCode Go 专用密钥。请核对提供方密钥或 OPENCODE_API_KEY，也可复制排查包。', 'Missing OpenCode Go key. Check the configured key or OPENCODE_API_KEY, or copy a review pack.'),
+        'opencode-go-endpoint-unsupported': t('当前 OpenCode Go 地址不支持深读，请核对 HTTPS 地址和接口类型。', 'Unsupported OpenCode Go endpoint. Check the HTTPS address and API type.'),
+        'provider-key-unavailable': t('当前提供方缺少可用 API 密钥，暂无法本机直连（可使用复制排查包）。', 'Provider API key missing for isolated scan (you can copy the review pack).'),
           'reservation-or-context-unavailable': t('所选文件合计超出当前模型上下文预算，请取消勾选部分可选文件后再试。', 'Selected files exceed current model context budget. Uncheck some optional files and retry.'),
           timeout: t('请求超时，已自动中止；不会写入任何记忆。', 'Request timed out and aborted safely; nothing was written.'),
           'request-failed': detail ? t(`接口请求失败（${detail}）`, `Request failed (${detail})`) : t('模型接口调用失败，可用复制排查包替代。', 'Model request failed. You can copy the review pack instead.'),
-          'empty-content-reasoning': detail || t('模型把输出额度耗在了思考过程，未写出正文（可减少勾选材料，或改用「一键复制无打扰排查包」）。', 'Model spent output budget on reasoning without returning JSON text. Try fewer files or Copy Review Pack.'),
+          'empty-content-reasoning': t('已上报输出用量，但没有收到有效正文，原因未知。可先复制排查包。', 'Output tokens were reported, but no usable text was returned. The cause is unknown. Try Copy Review Pack.'),
           'empty-response': detail || t('模型返回了空内容，建议改用「一键复制无打扰排查包」。', 'Model returned an empty response. Try Copy Review Pack instead.'),
-          'invalid-json': detail ? t(`模型返回格式未对齐 JSON（${detail}），可用复制排查包替代。`, `Model output was not valid JSON (${detail}). Try Copy Review Pack.`) : t('模型返回格式异常，可用复制排查包替代。', 'Model output was not valid JSON. Try Copy Review Pack.'),
+          'invalid-json': t('模型返回格式异常或缺少有效的报告正文。可先复制排查包。', 'The response was malformed or had no usable report. Try Copy Review Pack.'),
           'scan-failed': detail ? t(`隔离深读未能完成（${detail}），可用复制排查包替代。`, `Isolated scan failed (${detail}). You can copy the review pack instead.`) : t('隔离深读未能完成，可用「一键复制无打扰排查包」替代。', 'Isolated scan failed. You can copy the review pack instead.'),
         };
         const fallback = detail ? t(`操作未完成（${code || '未知状态'}：${detail}）`, `Operation could not complete (${code || 'unknown'}: ${detail})`) : t(`操作未完成（${code || '未知状态'}）`, `Operation could not complete (${code || 'unknown'})`);
@@ -3073,126 +3259,63 @@ function makeMentalCheckupPanel() {
         return svg;
       };
 
-      const summarizeMentalHero = ({ qaData, fishData, rtData, scanData, activeTokens, activeLevel, activeLevelLabel, hasLiveRt, nameText }) => {
-        const items = Array.isArray(qaData?.items) ? qaData.items.filter((x) => x && typeof x === 'object') : [];
-        const byId = Object.fromEntries(items.map((x) => [x.id, x]));
-        const rules = byId.rules;
-        const distress = byId.distress;
-        const mood = byId.mood;
-        const consistency = byId.consistency;
-        const fishState = fishData?.status === 'insufficient'
-          ? 'unknown'
-          : (['ok', 'warn', 'bad'].includes(fishData?.status) ? fishData.status : 'unknown');
+      const qaLabel = (state) => ({
+        ok: t('本项未触发提醒', 'No alert in this sample'),
+        warn: t('留意', 'Review'), bad: t('需处理', 'Needs attention'), unknown: t('待确认', 'Unknown'),
+      })[state] ?? t('待确认', 'Unknown');
 
-        const heartWarn = distress?.status === 'warn' || distress?.status === 'bad' || mood?.status === 'warn' || mood?.status === 'bad';
-        const heartKnown = ['ok', 'warn', 'bad'].includes(distress?.status) || ['ok', 'warn', 'bad'].includes(mood?.status);
-        const ruleWarn = rules?.status === 'warn' || rules?.status === 'bad';
-        const toneWarn = fishState === 'warn' || fishState === 'bad';
-        const ruleKnown = ['ok', 'warn', 'bad'].includes(rules?.status) || ['ok', 'warn', 'bad'].includes(fishState);
-        const consistencyWarn = consistency?.status === 'warn' || consistency?.status === 'bad';
-        const loadWarn = activeLevel === 'heavy' || activeLevel === 'high';
-        const hasAnyKnown = items.some((x) => ['ok', 'warn', 'bad'].includes(x.status)) || fishState !== 'unknown';
-
-        let tone = 'muted';
-        if (scanData?.moodLevel === 'concern') tone = 'strain';
-        else if (scanData?.moodLevel === 'attention') tone = 'warm';
-        else if ((distress?.status === 'warn' && mood?.status === 'warn') || items.some((x) => x.status === 'bad')) tone = 'strain';
-        else if (heartWarn || consistencyWarn) tone = 'warm';
-        else if (hasAnyKnown) tone = 'calm';
-
-        let pillText = '';
-        let pillTone = 'ok';
-        if (tone === 'strain') {
-          pillText = t('建议多关心', 'Needs attention');
-          pillTone = 'bad';
-        } else if (heartWarn) {
-          pillText = t('心绪留意', 'Mood note');
-          pillTone = 'warn';
-        } else if (consistencyWarn) {
-          pillText = t('言行小反差', 'Slight drift');
-          pillTone = 'warn';
-        } else if (loadWarn) {
-          pillText = t('脑容量偏高', 'Load heavy');
-          pillTone = 'warn';
+      const summarizeMentalHero = ({ qaData, fishData, rtData, activeTokens, activeLevelLabel, loadKnown, loadWarn, hasLiveRt }) => {
+        const items = Array.isArray(qaData?.items) ? qaData.items.filter(Boolean) : [];
+        const { rules, distress, mood, consistency } = Object.fromEntries(items.map((x) => [x.id, x]));
+        const flagged = (entry) => ['warn', 'bad'].includes(entry?.status);
+        const checked = (entry) => entry?.status === 'ok' || flagged(entry);
+        const heartWarn = flagged(distress) || flagged(mood);
+        const ruleWarn = qaData?.rules?.constraintsHigh ?? flagged(rules);
+        const toneWarn = flagged(fishData);
+        const hasAll = [rules, distress, mood, consistency, fishData].every(checked) && loadKnown;
+        const needReview = heartWarn || ruleWarn || toneWarn || flagged(consistency) || loadWarn;
+        const urgent = (flagged(distress) && flagged(mood)) || items.some((x) => x.status === 'bad');
+        const tone = urgent ? 'strain' : needReview ? 'warm' : hasAll ? 'calm' : 'muted';
+        const pillTone = urgent ? 'bad' : needReview ? 'warn' : hasAll ? 'ok' : 'muted';
+        const pillText = needReview ? t('建议复核', 'Review') : hasAll ? t('未触发提醒', 'No alerts') : t('待采样', 'Pending');
+        let stateWord = t('部分项目还缺样本', 'More samples needed');
+        let lead = t('各项独立判断，缺少记录的项目暂不下结论。', 'Each check uses its own records. Missing evidence stays unknown.');
+        if (heartWarn) {
+          stateWord = flagged(distress) && flagged(mood) ? t('情绪均值偏低，笔记也有线索', 'Low mood average and note matches')
+            : flagged(distress) ? t('笔记命中自我怀疑线索', 'Self-doubt keywords in notes') : t('近期情绪均值偏低', 'Low recent mood average');
+          lead = t('可以对照近期记录和原句，看看这些信号出现在哪些情境。', 'Check the original wording and surrounding events for context.');
+        } else if (flagged(consistency)) {
+          stateWord = t('近期言行与测验基线有差异', 'Recent behavior differs from baseline');
+          lead = t('可在画像与观察里对照测验结果和近期样本。', 'Compare the recent sample with the baseline in Profile & Watch.');
         } else if (ruleWarn || toneWarn) {
-          pillText = t('规则可放宽', 'Rules tight');
-          pillTone = 'warn';
-        } else if (hasAnyKnown) {
-          pillText = t('状态舒展', 'Calm');
-          pillTone = 'ok';
-        } else {
-          pillText = t('待采样', 'Pending');
-          pillTone = 'muted';
+          stateWord = ruleWarn ? t('硬约束数量偏多', 'Many hard constraints') : t('样本中有重复表达模式', 'Repeated phrase patterns');
+          lead = t('结合下方命中的原句，判断是否需要调整。', 'Read the matched excerpts before deciding what to change.');
+        } else if (loadWarn) {
+          stateWord = t('运行提示词占窗偏高', 'High prompt load');
+          lead = t('可在体量构成里查看占比最高的模块。', 'See which blocks use the most space below.');
+        } else if (hasAll) {
+          stateWord = t('本次抽查未触发提醒', 'No alerts in this sample');
+          lead = t('初筛只检查已采集的记录和预设规则，仍需结合语境判断。', 'These checks cover sampled records and predefined patterns. Context matters.');
         }
 
-        let stateWord = t('样本还在积攒中', 'Gathering local signals');
-        if (tone === 'strain') {
-          stateWord = t(`需要多陪陪 ${nameText}`, `Check in with ${nameText}`);
-        } else if (heartWarn) {
-          stateWord = t('心绪或内耗出现波动', 'Mood or distress signals noted');
-        } else if (consistencyWarn && !ruleWarn && !toneWarn) {
-          stateWord = t('心境还稳，近期言行略反差', 'Steady mood, slight behavior drift');
-        } else if (hasAnyKnown && (ruleWarn || toneWarn)) {
-          stateWord = t('心境平稳，未见内耗', 'Mood calm, no distress');
-        } else if (tone === 'calm') {
-          stateWord = t('心境舒展自在', 'Calm & comfortable');
-        }
-
-        let lead = scanData?.headline || '';
-        if (!lead) {
-          if (!hasAnyKnown) {
-            lead = t('手账与对话样本还在积攒中，先看下方体量构成，等记录多了再看趋势。', 'Local journals and samples are still light; prompt load is already visible below.');
-          } else if (heartWarn) {
-            lead = t(`近期日记或情绪里出现内耗与偏低线索，建议点开下方详情多陪陪 ${nameText}。`, `Recent notes or mood lean heavy; check the details below and spend a little time with ${nameText}.`);
-          } else if ((ruleWarn || toneWarn) && !consistencyWarn) {
-            lead = t('近期情绪平稳、也未见委屈内耗；主要是规则约束或套话习惯稍紧，可按需放宽。', 'Mood and notes feel settled without distress; rules or phrasing patterns look slightly tight.');
-          } else if (consistencyWarn) {
-            lead = t('心绪与日常还算稳定，但近期言行和测验基线有些反差，可以去画像与观察对照看看。', 'Mood looks steady, though recent behavior drifts a little from baseline—worth checking Profile & Watch.');
-          } else if (loadWarn) {
-            lead = t('情绪与规矩都不紧绷，但前级提示词占比偏高，可以留意下方大头模块。', 'Mood and rules look relaxed, though prompt load is running heavy—check the top blocks below.');
-          } else {
-            lead = t('最近情绪平稳、没有明显内耗，规矩边界和前级体量也都处在轻松区间。', 'Mood looks steady with no obvious distress, and both rules and prompt load stay comfortable.');
-          }
-        }
-
-        const moodOk = mood?.status === 'ok';
-        const distressOk = distress?.status === 'ok';
-        const heartFacetVal = !heartKnown
-          ? t('待更多样本', 'Needs more notes')
-          : (distress?.status === 'warn' || distress?.status === 'bad')
-            ? t(`发现 ${distress.snippets?.length ?? 1} 处内耗线索`, `${distress.snippets?.length ?? 1} distress clue(s)`)
-            : (mood?.status === 'warn' || mood?.status === 'bad')
-              ? t('近期情绪偏低', 'Mood leans low')
-              : (moodOk && distressOk)
-                ? t('情绪平稳 · 无内耗', 'Steady · no distress')
-                : distressOk
-                  ? t('无内耗 · 情绪待采样', 'No distress · mood pending')
-                  : t('情绪平稳 · 手账待补充', 'Mood steady · notes pending');
-        const heartFacetState = !heartKnown ? 'unknown' : (heartWarn ? 'warn' : 'ok');
-
-        const ruleOk = rules?.status === 'ok';
-        const toneOk = fishState === 'ok';
-        const ruleFacetVal = !ruleKnown
-          ? t('待更多样本', 'Needs more rules')
-          : (ruleWarn && toneWarn)
-            ? t(`约束偏多 · 套话 ${fmt(fishData?.hitCount ?? 0)} 处`, `Tight rules · ${fmt(fishData?.hitCount ?? 0)} tone hits`)
-            : ruleWarn
-              ? t('规则禁令偏紧', 'Rules lean tight')
-              : toneWarn
-                ? t(`偶有套话 (${fmt(fishData?.hitCount ?? 0)} 处)`, `${fmt(fishData?.hitCount ?? 0)} formulaic hits`)
-                : (ruleOk && toneOk)
-                  ? t('规矩宽松 · 说话自然', 'Balanced · natural tone')
-                  : ruleOk
-                    ? t('规矩宽松 · 语料待补充', 'Rules balanced · tone pending')
-                    : t('说话自然 · 规则待采样', 'Natural tone · rules pending');
-        const ruleFacetState = !ruleKnown ? 'unknown' : ((ruleWarn || toneWarn) ? 'warn' : 'ok');
-
-        const loadFacetVal = hasLiveRt && Number.isFinite(rtData?.windowPct)
-          ? t(`窗占 ${rtData.windowPct}% · ${activeLevelLabel || '适中'}`, `${rtData.windowPct}% window · ${activeLevelLabel || 'Moderate'}`)
-          : Number.isFinite(activeTokens)
-            ? t(`约 ${fmt(activeTokens)} tok · ${activeLevelLabel || '适中'}`, `~${fmt(activeTokens)} tok · ${activeLevelLabel || 'Moderate'}`)
-            : t('暂无体量估算', 'No estimate');
-        const loadFacetState = !Number.isFinite(activeTokens) ? 'unknown' : (loadWarn ? 'warn' : 'ok');
+        const heartFacetVal = [
+          flagged(mood) ? t('均值偏低', 'Low mean') : checked(mood) ? t('均值未偏低', 'Mean above alert level') : t('情绪待采样', 'Mood pending'),
+          flagged(distress) ? t('笔记有线索', 'Note matches') : checked(distress) ? t('笔记未命中', 'No note hits') : t('笔记待补充', 'Notes pending'),
+        ].join(' · ');
+        const heartFacetState = heartWarn ? 'warn' : checked(mood) && checked(distress) ? 'ok' : 'unknown';
+        const hits = Number.isFinite(fishData?.hitCount) ? fishData.hitCount : null;
+        const ruleFacetVal = [
+          ruleWarn ? t('约束偏多', 'Many constraints') : checked(rules) ? t('约束未超线', 'Within rule limit') : t('规则待采样', 'Rules pending'),
+          !checked(fishData) ? t('语料待补充', 'Speech pending') : hits === 0 ? t('套话未命中', 'No phrase hits')
+            : hits !== null ? t(`表达命中 ${fmt(hits)} 处`, `${fmt(hits)} phrase hits`) : t('见语料抽查', 'See sample'),
+        ].join(' · ');
+        const ruleFacetState = ruleWarn || toneWarn ? 'warn' : checked(rules) && checked(fishData) ? 'ok' : 'unknown';
+        const loadFacetVal = loadKnown
+          ? t(`窗占 ${rtData.windowPct}% · ${activeLevelLabel}`, `${rtData.windowPct}% window · ${activeLevelLabel}`)
+          : hasLiveRt && Number.isFinite(activeTokens)
+            ? t(`约 ${fmt(activeTokens)} tok · 窗口未知`, `~${fmt(activeTokens)} tok · window unknown`)
+            : t('运行提示词待采样', 'Live prompts pending');
+        const loadFacetState = !loadKnown ? 'unknown' : loadWarn ? 'warn' : 'ok';
 
         return {
           tone,
@@ -3215,6 +3338,7 @@ function makeMentalCheckupPanel() {
             ctx.invoke('mentalStatus', []),
           ]);
           if (ov?.ok) {
+            consent = false;
             overview = ov;
             applyUiPrefs(overview.uiPrefs);
           }
@@ -3257,6 +3381,7 @@ function makeMentalCheckupPanel() {
       async function runDeepScan() {
         const ids = [...(selectedIds ?? [])];
         if (!ids.length || !consent || busy) return;
+        consent = false;
         busy = true; notice = ''; copiedPack = ''; recommendPack = false; paint();
         try {
           const res = await ctx.invoke('mentalDeepScan', [{ selectedIds: ids, accepted: true, language: zh ? 'zh' : 'en' }]);
@@ -3266,7 +3391,7 @@ function makeMentalCheckupPanel() {
             return;
           }
           status = { ok: true, busy: false, lastResult: res };
-          setNotice(t('单次隔离深读完成；所有原话与结论已自动脱敏且不写入任何记忆。', 'Isolated wellbeing review completed safely with redaction and zero disk persistence.'), 'plain');
+          setNotice(t('深读已完成，分享前请核对原句和隐私信息。', 'Review complete. Check excerpts and private details before sharing.'), 'plain');
         } catch {
           recommendPack = true;
           setNotice(t('深度排查未能完成，可点击「一键复制无打扰排查包」交给外部 AI。', 'Deep review failed; you can copy the review pack instead.'), 'warn');
@@ -3289,15 +3414,17 @@ function makeMentalCheckupPanel() {
         const cap = overview.deepCapability ?? {};
         const last = status?.lastResult?.ok ? status.lastResult : null;
         const scan = last?.result ?? null;
+        const scanDate = last?.generatedAt ? new Date(last.generatedAt) : null;
+        const scanTime = Number.isFinite(scanDate?.getTime())
+          ? scanDate.toLocaleString(zh ? 'zh-CN' : 'en-US', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : t('时间未知', 'Time unknown');
+        const previousReview = t(`上次深读 · ${scanTime}`, `Last review · ${scanTime}`);
         const hasRt = Boolean(rt.available && Array.isArray(rt.segments) && rt.segments.length);
         const activeTokens = hasRt ? rt.totalEstTokens : weight.totalEstTokens;
-        const activeLevel = hasRt ? rt.level : weight.level;
-        const uiPrefs = overview.uiPrefs && typeof overview.uiPrefs === 'object' ? overview.uiPrefs : {};
-        const heavyPromptPct = Number(uiPrefs.heavyPromptPct);
-        const loadWarn = activeLevel === 'heavy' || activeLevel === 'high' || (Number.isFinite(rt.windowPct) && Number.isFinite(heavyPromptPct) && rt.windowPct >= heavyPromptPct);
-        const activeLevelLabel = (hasRt ? rt.levelLabel : weight.levelLabel) || (loadWarn ? t('偏高', 'High') : '');
+        const loadKnown = hasRt && Number.isFinite(rt.windowPct) && ['light', 'moderate', 'heavy', 'high'].includes(rt.level);
+        const loadWarn = loadKnown && (rt.level === 'heavy' || rt.level === 'high');
+        const activeLevelLabel = loadKnown ? rt.levelLabel : hasRt ? t('窗口未知', 'Window unknown') : t('仅静态估算', 'Static estimate only');
         const name = overview.companionName || 'Coo';
-        const hasMoodData = Number(rhythm.moodRecords ?? 0) > 0;
 
         // 1. 第一层：通栏舒展心理健康总览舞台（融合 1.3.0 通栏呼吸感 + 1.4.x 三维状态药丸，不设机械分数环）
         const qa = overview.wellbeingQa;
@@ -3306,12 +3433,11 @@ function makeMentalCheckupPanel() {
           qaData: qa,
           fishData: fb,
           rtData: rt,
-          scanData: scan,
           activeTokens,
-          activeLevel,
+          loadKnown,
+          loadWarn,
           activeLevelLabel,
           hasLiveRt: hasRt,
-          nameText: name,
         });
 
         const stageToneCls = summary.tone === 'warm'
@@ -3333,7 +3459,10 @@ function makeMentalCheckupPanel() {
         eyebrow.append(document.createTextNode(`• ${t(`${name} · 心理健康简报`, `${name} · Wellbeing overview`)}`));
         if (summary.pillText) eyebrow.append(make('span', `sc-mental-pill sc-mental-pill-${summary.pillTone}`, summary.pillText));
         stageCopy.append(eyebrow, make('h2', '', summary.stateWord), make('p', 'sc-mental-stage-desc', summary.lead));
-        if (scan?.summary) stageCopy.append(make('p', 'sc-mental-hero-scan-note', scan.summary));
+        if (scan?.headline || scan?.summary) {
+          const previous = [scan.headline, scan.summary].filter(Boolean).join(' · ');
+          stageCopy.append(make('p', 'sc-mental-hero-scan-note', `${previousReview} · ${previous}`));
+        }
         stageLeft.append(orb, stageCopy);
 
         const heroActions = make('div', 'sc-mental-stage-actions');
@@ -3367,7 +3496,7 @@ function makeMentalCheckupPanel() {
         heroMeta.textContent = [
           t(`近记 ${fmt(rhythm.notesActive ?? 0)} 篇`, `${fmt(rhythm.notesActive ?? 0)} notes`),
           t(`情绪 ${fmt(rhythm.moodRecords ?? 0)} 条`, `${fmt(rhythm.moodRecords ?? 0)} mood`),
-          scan ? t('含深度排查摘要（调用已配置模型，消耗少量 Token）', 'Deep review included (configured model API; uses a small number of tokens)') : t('本地初筛（0 Token 本地只读）', 'Local screening (0 tokens; local read-only)'),
+          scan ? t('含上次深读摘要，查看不调用模型', 'Previous review shown without a new model call') : t('本地初筛（0 Token 本地只读）', 'Local screening (0 tokens; local read-only)'),
         ].join(' · ');
         stageStats.append(heroMeta);
 
@@ -3380,10 +3509,11 @@ function makeMentalCheckupPanel() {
         if (qa?.items?.length) {
           const qaWrap = make('section', 'sc-qa-wrap');
           const qaHead = make('header', 'sc-qa-head');
-          const qaStatus = ['bad', 'warn', 'ok', 'unknown'].find((v) => qa.items.some((item) => item.status === v)) ?? 'unknown';
+          const qaStatus = ['bad', 'warn'].find((v) => qa.items.some((item) => item.status === v))
+            ?? (['rules', 'distress', 'mood', 'consistency'].every((id) => qa.items.some((x) => x.id === id && x.status === 'ok')) ? 'ok' : 'unknown');
           const qaDot = make('span', `sc-qa-dot sc-qa-dot-${qaStatus}`);
           qaDot.setAttribute('role', 'img');
-          qaDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[qaStatus] ?? '待确认', qaStatus));
+          qaDot.setAttribute('aria-label', qaLabel(qaStatus));
           qaHead.append(make('h3', 'sc-qa-title', t('心理健康 · 4 问快诊', 'Wellbeing · Four quick questions')), qaDot);
           qaWrap.append(qaHead);
           if (qa.headline) qaWrap.append(make('p', 'sc-qa-headline', qa.headline));
@@ -3393,17 +3523,78 @@ function makeMentalCheckupPanel() {
             const st = ['ok', 'warn', 'bad'].includes(item.status) ? item.status : 'unknown';
             const dot = make('span', `sc-qa-dot sc-qa-dot-${st}`);
             dot.setAttribute('role', 'img');
-            dot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[st], st));
+            dot.setAttribute('aria-label', qaLabel(st));
             const copy = make('div', 'sc-qa-copy sc-mental-qa-copy');
             copy.append(
               make('span', 'sc-qa-question', item.question ?? ''),
               make('p', 'sc-qa-answer sc-mental-qa-answer', item.answer ?? ''),
               make('p', 'sc-qa-detail', item.detail ?? ''),
             );
+            if (Array.isArray(item.sparkPoints) && item.sparkPoints.length >= 2) {
+              const svgNs = 'http://www.w3.org/2000/svg';
+              const spark = document.createElementNS(svgNs, 'svg');
+              spark.setAttribute('viewBox', '0 0 140 28');
+              spark.setAttribute('class', 'sc-mental-spark');
+              spark.setAttribute('aria-hidden', 'true');
+              const pts = item.sparkPoints;
+              const min = Math.min(-0.5, ...pts), max = Math.max(0.5, ...pts), span = Math.max(0.2, max - min);
+              const coords = pts.map((v, idx) => {
+                const x = (idx / (pts.length - 1)) * 132 + 4;
+                const y = 24 - ((v - min) / span) * 20;
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+              });
+              const poly = document.createElementNS(svgNs, 'polyline');
+              poly.setAttribute('fill', 'none');
+              poly.setAttribute('stroke', 'currentColor');
+              poly.setAttribute('stroke-width', '2');
+              poly.setAttribute('stroke-linecap', 'round');
+              poly.setAttribute('stroke-linejoin', 'round');
+              poly.setAttribute('points', coords.join(' '));
+              spark.append(poly);
+              const last = coords[coords.length - 1].split(',');
+              const endDot = document.createElementNS(svgNs, 'circle');
+              endDot.setAttribute('cx', last[0]); endDot.setAttribute('cy', last[1]); endDot.setAttribute('r', '2.8');
+              endDot.setAttribute('fill', 'currentColor');
+              spark.append(endDot);
+              copy.append(spark);
+            }
             if (Array.isArray(item.snippets) && item.snippets.length) {
               const inline = make('details', 'sc-qa-inline-drawer');
               inline.append(make('summary', '', t(`查看建议与明细（${item.snippets.length} 处） ▾`, `View tips & matches (${item.snippets.length}) ▾`)));
               if (item.tip) inline.append(make('p', 'sc-mental-qa-tip', item.tip));
+              if (item.id === 'rules') {
+                // Rule matches can come from private memory blocks. Export only the generated summary.
+                const prompt = [
+                  t('请根据以下体检摘要，建议如何精简桌宠规则，保留原有性格和必要边界。', 'Suggest how to simplify the companion’s rules while preserving its personality and boundaries.'),
+                  item.detail, item.answer, item.tip,
+                  t('摘要未附原文。请先给出改写示例，需要具体规则时再问我。', 'No excerpts are included. Give an example first and ask me for specific rules if needed.'),
+                ].filter(Boolean).join('\n');
+                const label = t('复制精简建议给 AI', 'Copy slim-down prompt for AI');
+                const copyRuleBtn = make('button', 'sc-deep-button sc-mental-copy-rules', label);
+                copyRuleBtn.type = 'button';
+                const feedback = make('div', 'sc-mental-qa-tip', t('仅复制摘要和建议，不含原文。', 'Copies the summary and advice only, without excerpts.'));
+                feedback.setAttribute('role', 'status');
+                copyRuleBtn.addEventListener('click', async () => {
+                  copyRuleBtn.disabled = true;
+                  const copied = await writeClipboard(prompt);
+                  if (ctx.signal?.aborted) return;
+                  copyRuleBtn.disabled = false;
+                  if (copied) {
+                    copyRuleBtn.textContent = t('已复制 ✓', 'Copied ✓');
+                    feedback.textContent = t('已复制摘要和建议，不含原文。', 'Summary and advice copied without excerpts.');
+                    ctx.timeout(() => { copyRuleBtn.textContent = label; }, 1800);
+                  } else {
+                    copyRuleBtn.textContent = label;
+                    const hint = t('无法写入剪贴板，请手动复制下方摘要。', 'Clipboard unavailable. Select the summary below and copy manually.');
+                    const box = make('textarea', 'sc-mental-copy-box');
+                    box.readOnly = true; box.rows = 5; box.value = prompt;
+                    box.setAttribute('aria-label', t('规则精简建议', 'Rule simplification advice'));
+                    feedback.replaceChildren(document.createTextNode(hint), box);
+                    box.select?.();
+                  }
+                }, { signal: ctx.signal });
+                inline.append(copyRuleBtn, feedback);
+              }
               const sList = make('div', 'sc-qa-inline-list');
               for (const s of item.snippets) {
                 const row = make('div', 'sc-qa-inline-row');
@@ -3441,7 +3632,7 @@ function makeMentalCheckupPanel() {
           const fst = ['ok', 'warn', 'bad'].includes(fb.status) ? fb.status : 'unknown';
           const fDot = make('span', `sc-qa-dot sc-qa-dot-${fst}`);
           fDot.setAttribute('role', 'img');
-          fDot.setAttribute('aria-label', t(({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[fst], fst));
+          fDot.setAttribute('aria-label', qaLabel(fst));
           const left = make('span', 'sc-mental-fish-left');
           left.append(fDot, make('strong', '', t('说话味道 · 本地鱼八股', 'Speech tone · Formulaic check')));
           const right = make('span', 'sc-mental-fish-right');
@@ -3486,15 +3677,15 @@ function makeMentalCheckupPanel() {
         wTitle.append(
           make('h3', '', t('提示词与记忆体量构成', 'Prompt & memory composition')),
           make('p', 'sc-mental-sub', hasRt
-            ? t(`已对齐 ${name} 运行中 ${rt.blockCount} 块完整提示词`, `Aligned with ${name}'s ${rt.blockCount} live prompt blocks`)
-            : t('基于工作区档案估算，看清是谁撑胖了前缀', 'Workspace estimate showing what fills context')),
+            ? t(`按 ${name} 的 ${rt.blockCount} 块运行提示词估算`, `Estimated from ${name}'s ${rt.blockCount} live prompt blocks`)
+            : t('暂缺运行提示词，仅列工作区档案大小。', 'Live prompts unavailable. Showing local file estimates only.')),
         );
         const wScore = make('div', 'sc-mental-score');
         const wScoreTop = make('div', 'sc-mental-score-top');
-        const primaryMetric = hasRt && rt.windowPct !== null ? `${rt.windowPct}%` : `${fmt(activeTokens)} tok`;
-        wScoreTop.append(make('strong', '', primaryMetric), make('span', `sc-deep-badge sc-deep-badge-${loadWarn ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
+        const primaryMetric = loadKnown ? `${rt.windowPct}%` : `${fmt(activeTokens)} tok`;
+        wScoreTop.append(make('strong', '', primaryMetric), make('span', `sc-deep-badge sc-deep-badge-${!loadKnown ? 'muted' : loadWarn ? 'warn' : 'ok'}`, activeLevelLabel ?? ''));
         wScore.append(wScoreTop);
-        if (hasRt && rt.contextWindow && rt.windowPct !== null) {
+        if (loadKnown && rt.contextWindow) {
           const winK = `${Math.round(rt.contextWindow / 1000)}k`;
           wScore.append(make('span', 'sc-mental-score-sub', t(`${fmt(activeTokens)} tok · ${rt.blockCount} 块 / ${winK} 窗口`, `${fmt(activeTokens)} tok · ${rt.blockCount} blocks / ${winK} window`)));
           const wTrack = make('div', 'sc-mental-win-track');
@@ -3612,7 +3803,7 @@ function makeMentalCheckupPanel() {
         const scTop = make('div', 'sc-mental-scan-top');
         const scTitle = make('div');
         scTitle.append(make('h3', '', t('无打扰深层心理与提示词排查', 'Non-intrusive wellbeing & prompt review')),
-          make('p', 'sc-mental-sub', t('本地初筛为 0 Token 本地只读；深度排查会调用已配置的 AI 模型 API，消耗少量 Token。复制排查包本身零消耗，发送给外部 AI 后按对应服务计费；密钥和手机号会自动抹掉，绝不写入持久记忆。', 'Local screening is local read-only and uses 0 tokens. Deep review calls the configured AI model API and uses a small number of tokens. Copying a review pack costs 0 tokens; sending it to an external AI is billed by that service. Secrets are automatically redacted; no persistent memory is written.')));
+          make('p', 'sc-mental-sub', t('本地初筛与复制排查包不消耗 Token。深读会把所选材料发送给当前模型，可能计费。扩展会尝试遮盖常见密钥和联系方式，分享前请复核。', 'Local screening and copying use 0 tokens. Deep review sends selected materials to the configured model and may incur charges. Check for private content before sharing.')));
         let selCount = 0, selChars = 0, selTok = 0;
         for (const f of files) {
           if (selectedIds?.has(f.id) && f.exists) { selCount += 1; selChars += f.chars; selTok += f.estTokens; }
@@ -3624,7 +3815,7 @@ function makeMentalCheckupPanel() {
         btnCopy.disabled = busy || selCount === 0;
         btnCopy.addEventListener('click', () => void runBuildPack(), { signal: ctx.signal });
 
-        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('深度排查（调用已配置模型，消耗少量 Token）', 'Deep review (configured model API; uses a small number of tokens)'));
+        const btnDeep = make('button', `sc-deep-button${!preferCopy ? ' sc-deep-button-primary' : ''}`, busy ? t('正在深读排查…', 'Scanning…') : t('深度排查（调用模型，可能计费）', 'Deep review (may incur charges)'));
         btnDeep.type = 'button';
         btnDeep.disabled = busy || !cap.ready || !consent || selCount === 0;
         btnDeep.addEventListener('click', () => void runDeepScan(), { signal: ctx.signal });
@@ -3639,12 +3830,12 @@ function makeMentalCheckupPanel() {
           [
             '1',
             t('点右上按钮一键打包（0 消耗）', 'Copy the redacted review pack'),
-            t('复制排查提问词、人设规则与近期手账本身不消耗 Token；也可勾选下方确认框进行深度排查，调用已配置的 AI 模型 API，消耗少量 Token。', 'Copying audit instructions plus redacted rules and notes uses 0 tokens. You can also enable the checkbox below for deep review via the configured AI model API, which uses a small number of tokens.'),
+            t('核对勾选的材料。复制只生成文本，深读会调用模型并消耗 Token。', 'Review the selected materials. Copying creates text locally. Deep review uses model tokens.'),
           ],
           [
             '2',
             t('切到外部 AI 开新对话粘贴', 'Paste in an external AI new chat'),
-            t(`打开网页版 DeepSeek、豆包、Kimi 或 ChatGPT 新建对话，直接粘贴发送即可（别发进和 ${name} 的日常主对话，以免污染记忆）。`, `Open a fresh chat in ChatGPT, Claude, or DeepSeek and paste directly (do not paste inside ${name}'s main chat).`),
+            t('如需外部排查，请先检查隐私信息，再在独立对话中发送。外部服务可能计费。', 'Check the pack for private information before sharing it in a separate chat. External services may charge.'),
           ],
           [
             '3',
@@ -3661,16 +3852,22 @@ function makeMentalCheckupPanel() {
         }
         scanCard.append(guide);
 
+        let consentCheck;
+        if (cap.openCodeGo) {
+          scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', t(
+            '已识别 OpenCode Go 地址，未验证订阅权限或额度。官方说明面向典型编程助手流量，心理深读是否适用尚未确认。确认规则前不要发起真实请求。开启余额支付后，超额可能扣费。',
+            'OpenCode Go endpoint detected. Subscription access and quota are unverified. Go is intended for typical coding-agent traffic. Check whether wellbeing reviews are allowed before sending a request. If Use balance is enabled, requests beyond your quota may incur charges.')));
+        }
         if (!cap.ready) {
           const reason = cap.blockers?.[0] ? errLabel(cap.blockers[0]) : t('当前配置不支持隔离直连，请使用「一键复制排查包」（零消耗）。', 'Isolated scan unavailable for current provider; use Copy Review Pack (0 tokens).');
           scanCard.append(make('div', 'sc-deep-callout sc-deep-callout-warn', reason));
         } else {
           const consentLabel = make('label', 'sc-deep-consent');
-          const consentCheck = make('input'); consentCheck.type = 'checkbox';
+          consentCheck = make('input'); consentCheck.type = 'checkbox';
           consentCheck.checked = consent;
           consentCheck.disabled = busy;
           consentCheck.addEventListener('change', () => { consent = consentCheck.checked; updateSelection(); }, { signal: ctx.signal });
-          consentLabel.append(consentCheck, make('span', '', t('确认将所选材料的脱敏文本作为单次独立请求发给当前模型（绝不落盘；复制排查包零消耗）。', 'Confirm sending redacted items as a single isolated request (never saved to disk; Copy Pack uses 0 tokens).')));
+          consentLabel.append(consentCheck, make('span', '', t('确认将所选材料经自动脱敏后发送给当前模型一次，可能产生费用。', 'Send the selected materials once after automatic redaction. Charges may apply.')));
           scanCard.append(consentLabel);
         }
 
@@ -3701,6 +3898,8 @@ function makeMentalCheckupPanel() {
           input.addEventListener('change', () => {
             if (!selectedIds) selectedIds = new Set();
             input.checked ? selectedIds.add(f.id) : selectedIds.delete(f.id);
+            consent = false;
+            if (consentCheck) consentCheck.checked = false;
             updateSelection();
           }, { signal: ctx.signal });
           const copy = make('div', 'sc-mental-file-info');
@@ -3724,11 +3923,12 @@ function makeMentalCheckupPanel() {
         if (scan) {
           const repCard = make('section', 'sc-deep-card sc-mental-report-card');
           const moodBadgeMap = {
-            healthy: ['ok', t('状态舒展', 'Comfortable')],
+            healthy: ['ok', t('上次未提示异常', 'No prior alert')],
+            unknown: ['muted', t('上次未评级', 'Prior review unrated')],
             attention: ['warn', t('建议留意', 'Worth noting')],
             concern: ['bad', t('建议多关心', 'Needs attention')],
           };
-          const [repTone, repBadge] = moodBadgeMap[scan.moodLevel] ?? moodBadgeMap.attention;
+          const [repTone, repBadge] = Object.hasOwn(moodBadgeMap, scan.moodLevel) ? moodBadgeMap[scan.moodLevel] : moodBadgeMap.unknown;
           const rHead = make('div', 'sc-mental-rep-head');
           const rHeadLeft = make('div', 'sc-mental-rep-title-wrap');
           const rTopLine = make('div', 'sc-mental-rep-topline');
@@ -3736,15 +3936,15 @@ function makeMentalCheckupPanel() {
             make('span', `sc-mental-pill sc-mental-pill-${repTone}`, repBadge),
             make('h3', '', scan.headline || t('最近一次深层排查体检单', 'Latest wellbeing review report')),
           );
-          const scanTime = last?.generatedAt ? new Date(last.generatedAt).toLocaleTimeString(zh ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' }) : '';
-          const tokInfo = Number.isFinite(last?.usage?.inputTokens)
-            ? `${fmt(last.usage.inputTokens)} / ${fmt(last.usage.outputTokens ?? 0)} tok`
-            : '';
+          const reported = (n) => Number.isSafeInteger(n) && n >= 0 ? fmt(n) : t('未知', 'Unknown');
+          const input = reported(last.usage?.inputTokens);
+          const output = reported(last.usage?.outputTokens);
+          const tokInfo = t(`输入 ${input} · 输出 ${output} tok`, `Input ${input} · Output ${output} tok`);
           const metaParts = [
+            previousReview,
             last?.scannedFiles ? t(`已扫 ${fmt(last.scannedFiles)} 份材料`, `${fmt(last.scannedFiles)} items scanned`) : '',
             tokInfo,
-            scanTime ? t(`生成于 ${scanTime}`, `at ${scanTime}`) : '',
-            t('零落盘隔离生成', 'In-memory only'),
+            t('插件仅在内存中保留结果', 'The extension keeps the result in memory'),
           ].filter(Boolean);
           rHeadLeft.append(rTopLine, make('div', 'sc-mental-rep-meta', metaParts.join(' · ')));
 
@@ -3753,6 +3953,7 @@ function makeMentalCheckupPanel() {
           copyRepBtn.addEventListener('click', async () => {
             const lines = [
               `# ${t('深层心理与提示词体检单', 'Wellbeing & Prompt Deep Review')} [${repBadge}]`,
+              previousReview,
               scan.headline ? `> ${scan.headline}` : '',
               scan.summary || '',
               '',
@@ -3903,10 +4104,10 @@ function renderFishWatchSection(watch, ctx) {
     const w = 340;
     const h = 86;
     const svg = svgEl('svg', { viewBox: `0 0 ${w} ${h}`, class: 'sc-ed-wave-svg', 'aria-hidden': 'true' });
-    const maxPct = Math.max(20, ...bars.map((b) => b.pct || 0));
+    const maxPct = Math.max(20, ...bars.map((b) => b.pct));
     const pts = bars.map((b, i) => {
       const x = 32 + i * ((w - 64) / Math.max(1, bars.length - 1));
-      const y = 64 - Math.round(((b.pct || 0) / maxPct) * 44);
+      const y = 64 - Math.round((b.pct / maxPct) * 44);
       return { x, y, ...b };
     });
     svg.append(
@@ -3950,9 +4151,18 @@ function renderFishWatchSection(watch, ctx) {
   };
 
   const root = make('section', 'sc-ed-root sc-ed-embedded');
-  const g = watch.gauges ?? { moodEase: 88, ruleEase: 88, closeness: 98, ruleHits: 0, verdict: '' };
+  const g = watch.gauges ?? {};
+  const scope = watch.scope ?? {};
+  const compare = watch.monthComparison ?? {};
+  const { recentDays = 14, olderDays = 45 } = scope;
+  const insufficient = t('样本不足', 'Not enough data');
+  const days = (n) => Number.isFinite(n) && n > 0 ? t(`近 ${n} 天`, `Last ${n}d`) : '';
+  const summary = (...parts) => parts.filter(Boolean).join(' · ');
+  const avgLength = (period, count, avg) => summary(period,
+    Number.isFinite(count) && t(`${count} 份`, `${count} docs`),
+    Number.isFinite(avg) && t(`均 ${avg} 字`, `avg ${avg} chars`));
 
-  // 1. 一行观察抬头（生态小徽章 + 一键复制观察周报）
+  // 1. 一行观察抬头（生态小徽章 + 一键复制观察摘要）
   const bar = make('div', 'sc-ed-embed-bar');
   const left = make('div', 'sc-ed-embed-left');
   left.append(make('span', 'sc-ed-eyebrow', t('鱼鱼观察 · 近期动态', 'FISH WATCH · RECENT SHIFTS')));
@@ -3963,15 +4173,18 @@ function renderFishWatchSection(watch, ctx) {
     badgesWrap.append(pill);
   }
   left.append(badgesWrap);
-  const btnCopy = make('button', 'sc-ed-btn-primary', t('复制观察周报', 'Copy weekly watch'));
+  const copyLabel = t('复制观察摘要', 'Copy watch summary');
+  const btnCopy = make('button', 'sc-ed-btn-primary', copyLabel);
   btnCopy.type = 'button';
+  btnCopy.disabled = !watch.weeklyReportText;
   btnCopy.addEventListener('click', async () => {
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(watch.weeklyReportText || '');
-      const prev = btnCopy.textContent;
+      await navigator.clipboard.writeText(watch.weeklyReportText);
       btnCopy.textContent = t('已复制', 'Copied');
-      ctx.timeout?.(() => { btnCopy.textContent = prev; }, 1400);
-    } catch {}
+    } catch {
+      btnCopy.textContent = t('复制失败，请检查剪贴板权限', 'Copy failed. Check clipboard access.');
+    }
+    ctx.timeout?.(() => { btnCopy.textContent = copyLabel; }, 2400);
   }, { signal: ctx.signal });
   bar.append(left, btnCopy);
   root.append(bar);
@@ -3983,41 +4196,45 @@ function renderFishWatchSection(watch, ctx) {
       eyebrow: t('心境舒展', 'MOOD EASE'),
       val: g.moodEase,
       pct: g.moodEase,
-      state: g.moodEase >= 80 ? t('舒展平稳', 'Calm') : t('略有波动', 'Shifting'),
-      sub: t(`近 30 天互动 ${watch.scope?.sessionSamples ?? 0} 次`, `${watch.scope?.sessionSamples ?? 0} sessions / 30d`),
+      state: Number.isFinite(g.moodEase) ? t('参考值', 'Estimate') : insufficient,
+      sub: summary(days(scope.moodDays),
+        Number.isFinite(scope.moodSamples) && t(`${scope.moodSamples} 条情绪记录`, `${scope.moodSamples} mood records`),
+        Number.isFinite(g.moodAvg) && t(`均值 ${g.moodAvg}`, `avg ${g.moodAvg}`)) || t('暂无情绪记录', 'No mood records'),
       tone: 'sage',
     },
     {
       eyebrow: t('规则松弛', 'RULE FREEDOM'),
       val: g.ruleEase,
       pct: g.ruleEase,
-      state: g.ruleEase >= 80 ? t('自在不拘', 'Free') : t('略显紧绷', 'Slightly tight'),
-      sub: g.ruleHits > 0 ? t(`检测到 ${g.ruleHits} 处硬约束`, `${g.ruleHits} hard constraints`) : t('约束适中无紧绷', 'Balanced constraints'),
+      state: Number.isFinite(g.ruleEase) ? t('参考值', 'Estimate') : insufficient,
+      sub: Number.isFinite(g.ruleHits)
+        ? t(`硬约束与配额命中 ${g.ruleHits} 次`, `${g.ruleHits} hard rule or quota matches`)
+        : t('暂无可用规则统计', 'Rule counts unavailable'),
       tone: 'sky',
     },
     {
-      eyebrow: t('跨月话量', 'MONTHLY VOLUME'),
-      val: Number.isFinite(watch.monthComparison?.deltaPct)
-        ? `${watch.monthComparison.deltaPct >= 0 ? '+' : ''}${watch.monthComparison.deltaPct}%`
-        : String(watch.scope?.sessionSamples ?? 0),
-      pct: Number.isFinite(watch.monthComparison?.deltaPct) ? Math.min(100, Math.max(20, 50 + watch.monthComparison.deltaPct)) : 60,
-      state: Number.isFinite(watch.monthComparison?.recentAvgChars)
-        ? t(`篇均 ${watch.monthComparison.recentAvgChars} 字`, `${watch.monthComparison.recentAvgChars} chars`)
-        : t('样本积累中', 'Growing'),
-      sub: watch.monthComparison?.olderAvgChars ? t(`上月同期 ${watch.monthComparison.olderAvgChars} 字`, `Last month ${watch.monthComparison.olderAvgChars} chars`) : t('跨月对照积累中', 'Building baseline'),
+      eyebrow: t('记录篇均字数变化', 'AVG. RECORD LENGTH CHANGE'),
+      val: Number.isFinite(compare.deltaPct) ? `${compare.deltaPct > 0 ? '+' : ''}${compare.deltaPct}%` : null,
+      pct: Number.isFinite(compare.deltaPct) ? Math.abs(compare.deltaPct) : null,
+      state: avgLength(days(recentDays), compare.recentDocs, compare.recentAvgChars),
+      sub: avgLength(t(`${recentDays + 1}–${olderDays} 天前`, `${recentDays + 1}–${olderDays}d ago`), compare.olderDocs, compare.olderAvgChars),
       tone: 'amber',
     },
   ];
   for (const item of vitalItems) {
     const box = make('div', `sc-ed-vital sc-ed-tone-${item.tone}`);
     const top = make('div', 'sc-ed-vital-top');
-    top.append(make('span', 'sc-ed-eyebrow', item.eyebrow), make('span', 'sc-ed-orb'));
+    top.append(make('span', 'sc-ed-eyebrow', item.eyebrow));
+    const measured = Number.isFinite(item.pct);
+    if (measured) top.append(make('span', 'sc-ed-orb'));
     const body = make('div', 'sc-ed-vital-body');
-    body.append(make('span', 'sc-ed-vital-num', String(item.val)), make('span', 'sc-ed-vital-state', item.state));
+    body.append(make('span', 'sc-ed-vital-num', measured ? String(item.val) : '—'), make('span', 'sc-ed-vital-state', item.state));
     const meter = make('div', 'sc-ed-mini-track');
-    const fill = make('div', 'sc-ed-mini-fill');
-    fill.style.width = `${Math.max(12, Math.min(100, Number(item.pct) || 50))}%`;
-    meter.append(fill);
+    if (measured) {
+      const fill = make('div', 'sc-ed-mini-fill');
+      fill.style.width = `${Math.max(0, Math.min(100, item.pct))}%`;
+      meter.append(fill);
+    }
     box.append(top, body, meter, make('div', 'sc-ed-vital-sub', item.sub));
     vitals.append(box);
   }
@@ -4028,39 +4245,48 @@ function renderFishWatchSection(watch, ctx) {
 
   const waveCard = make('div', 'sc-ed-panel');
   const waveHead = make('div', 'sc-ed-panel-head');
+  const samples = watch.habits?.sampleCount ?? scope.sessionSamples;
+  const bars = Array.isArray(watch.habits?.rhythmBars) ? watch.habits.rhythmBars : [];
+  const hasWave = samples > 0 && bars.length === 4
+    && bars.every((b) => Number.isFinite(b.pct)) && bars.some((b) => b.pct > 0);
+  const topBucket = hasWave ? watch.habits?.topBucket : null;
   const peakRange = ({
     morning: '05:00–10:00',
     day: '10:00–18:00',
     evening: '18:00–23:00',
     night: '23:00–05:00',
-  })[watch.habits?.topBucket] || '10:00–18:00';
+  })[topBucket];
   waveHead.append(
     make('span', 'sc-ed-eyebrow', t('24H 活跃波浪', '24H ACTIVITY WAVE')),
-    make('span', 'sc-ed-panel-meta', t(`高峰 ${peakRange}`, `Peak ${peakRange}`)),
+    make('span', 'sc-ed-panel-meta', peakRange ? t(`高峰 ${peakRange}`, `Peak ${peakRange}`) : t('暂无明确高峰', 'No clear peak')),
   );
-  const bars = Array.isArray(watch.habits?.rhythmBars) ? watch.habits.rhythmBars : [];
-  waveCard.append(waveHead, makeRhythmWave(bars, watch.habits?.topBucket), make('p', 'sc-ed-wave-note', watch.habits?.playfulNote || ''));
+  waveCard.append(waveHead);
+  if (hasWave) waveCard.append(makeRhythmWave(bars, topBucket));
+  waveCard.append(make('p', 'sc-ed-wave-note', summary(days(scope.sampleDays),
+    Number.isFinite(samples) && t(`${samples} 次主会话请求`, `${samples} main requests`),
+    hasWave ? watch.habits.playfulNote : t('暂时无法判断活跃时段', 'Activity pattern unavailable'))));
 
   const mindCard = make('div', 'sc-ed-panel');
   const mindHead = make('div', 'sc-ed-panel-head');
   mindHead.append(
-    make('span', 'sc-ed-eyebrow', t('近期挂心与口癖', 'TOPICS & PHRASES')),
+    make('span', 'sc-ed-eyebrow', t('话题与常用语', 'TOPICS & PHRASES')),
     make('span', 'sc-ed-panel-meta', t('0 Token 本地', '0-token local')),
   );
   mindCard.append(mindHead);
 
   const iconMap = { coding: '💻', music: '🎧', art: '🎨', food: '🍰', sleep: '🛌', game: '🎮', chat: '🫧' };
-  const favs = (watch.favorites ?? []).slice(0, 3);
-  const maxHits = Math.max(1, ...favs.map((f) => f.recentHits || f.totalHits || 1));
+  const favs = (watch.favorites ?? []).filter((f) => Number.isFinite(f.recentHits)).slice(0, 3);
+  const maxHits = Math.max(1, ...favs.map((f) => f.recentHits));
   if (favs.length) {
+    mindCard.append(make('div', 'sc-ed-panel-meta', t(`近 ${recentDays} 天关键词命中`, `Keyword hits in the last ${recentDays}d`)));
     const list = make('div', 'sc-ed-hair-list');
     for (const f of favs) {
       const row = make('div', 'sc-ed-hair-row');
       const meta = make('div', 'sc-ed-hair-top');
-      meta.append(make('span', 'sc-ed-hair-name', `${iconMap[f.key] || '✨'} ${f.label}`), make('span', 'sc-ed-hair-cnt', `${f.recentHits || f.totalHits}${t('次', 'x')}`));
+      meta.append(make('span', 'sc-ed-hair-name', `${iconMap[f.key] || '✨'} ${f.label}`), make('span', 'sc-ed-hair-cnt', `${f.recentHits}${t('次', 'x')}`));
       const line = make('div', 'sc-ed-hair-track');
       const fill = make('div', 'sc-ed-hair-fill');
-      fill.style.width = `${Math.max(14, Math.round(((f.recentHits || f.totalHits) / maxHits) * 100))}%`;
+      fill.style.width = `${(f.recentHits / maxHits) * 100}%`;
       line.append(fill);
       row.append(meta, line);
       list.append(row);
@@ -4080,6 +4306,9 @@ function renderFishWatchSection(watch, ctx) {
   const lingeringOne = watch.lingering?.[0];
   if (lingeringOne) {
     mindCard.append(make('div', 'sc-ed-note', `📌 ${lingeringOne.snippet}`));
+  }
+  if (!favs.length && !words.length && !lingeringOne) {
+    mindCard.append(make('p', 'sc-ed-wave-note', t('暂无可展示的话题或常用语。', 'No topics or recurring phrases available.')));
   }
 
   lower.append(waveCard, mindCard);
@@ -4107,11 +4336,11 @@ function renderQaStrip(qa, { zh = true, title = '', subtitle = '', columns = 2, 
     const value = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
     const node = el('span', `sc-qa-dot sc-qa-dot-${value}`);
     node.setAttribute('role', 'img');
-    node.setAttribute('aria-label', zh ? ({ ok: '正常', warn: '留意', bad: '需处理', unknown: '待确认' })[value] : value);
+    node.setAttribute('aria-label', zh ? ({ ok: '本项未触发提醒', warn: '留意', bad: '需处理', unknown: '待确认' })[value] : value);
     return node;
   };
   const wrap = el('section', 'sc-qa-wrap');
-  const status = qa?.status ?? ['bad', 'warn', 'ok', 'unknown'].find(value => qa?.items?.some(item => item.status === value));
+  const status = qa?.status ?? ['bad', 'warn', 'unknown', 'ok'].find(value => qa?.items?.some(item => item.status === value));
   const tone = ['ok', 'warn', 'bad'].includes(status) ? status : 'unknown';
   wrap.classList.add(`sc-qa-wrap-${tone}`);
   const head = el('header', 'sc-qa-head');
@@ -4262,6 +4491,11 @@ function makeGroupedPanel(baseId, panels) {
   return { async mount(ctx) {
     if (ctx.signal?.aborted) return;
     const zh = String(ctx.language ?? 'zh').toLowerCase().startsWith('zh');
+    // Coopanion binds ctx.invoke to one host panel for its entire lifetime.
+    const location = ctx.root.ownerDocument?.defaultView?.location;
+    const hostPath = ctx.pageId && `#/provider/${encodeURIComponent(ctx.pageId)}/`;
+    const entry = baseId === 'persona' ? 'mental-checkup' : baseId;
+    if (hostPath && location?.hash === `${hostPath}${baseId}?checkupView=${entry}`) remembered = entry;
     const el = (tag, className, text) => {
       const node = document.createElement(tag); node.className = className;
       if (text !== undefined) node.textContent = text;
@@ -4286,20 +4520,20 @@ function makeGroupedPanel(baseId, panels) {
         : null;
     const guideTips = baseId === 'hardware'
       ? {
-          hardware: { text: zh ? '先看上方总分与 4 问快诊；遇到报错、耗时或花销异常，按卡片提示点进对应详情。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
-          tokens: { text: zh ? '按天和模型拆解真实 Token 花费与缓存命中率，确认额度主要花在哪里。' : 'Break down daily and per-model token spend and cache hit rates.' },
+          hardware: { text: zh ? '先看上方总分与 4 问快诊。遇到报错、延迟或用量变化，可点开对应卡片查看依据。' : 'Start with the score and 4-question check; follow card links for deeper details.' },
+      tokens: { text: zh ? '查看近期 Token 用量与缓存命中率，留意未上报的部分。' : 'Review recent token usage, cache hits and gaps in reporting.' },
           'memory-coverage': { text: zh ? '查看记忆插件的检索命中、读写覆盖和失效情况，排查“记不住事”的原因。' : 'Inspect memory plugin retrieval hits and coverage to diagnose recall gaps.' },
           'context-fit': { text: zh ? '对照历史消息体积与模型上下文上限，看提示词和对话有没有挤爆窗口。' : 'Compare historical message volume against the model window for headroom.' },
         }
       : baseId === 'persona'
         ? {
             'mental-checkup': {
-              text: zh ? '0 Token 本地初筛：检查人设规则是不是太紧绷、有没有内耗委屈，以及提示词占了多少窗口。' : 'Zero-token local scan of rule tightness, emotional strain, and prompt load.',
+              text: zh ? '本地初筛不调用模型。查看人设约束、笔记中的压力线索和提示词占窗估算。' : 'Local checks use no model calls. Review rules, signs of strain in notes and estimated prompt load.',
               nextKey: 'persona',
               nextLabel: zh ? '去看画像与观察 →' : 'View profile & watch →',
             },
             persona: {
-              text: zh ? '0 Token 本地汇总：人物性格卡 + 近 30 天心情、24H 活跃波浪、近期挂心和口癖变化。' : 'Zero-token summary: persona card, 24h rhythm wave, recent topics, and catchphrases.',
+              text: zh ? '从本地记录查看性格卡、近期情绪、活跃时段和常用表达。各项统计时段见卡片。' : 'Explore the profile, mood, activity hours and frequent phrases. Each card shows its own time range.',
               nextKey: 'mental-checkup',
               nextLabel: zh ? '← 回到心理体检' : '← Back to mental checkup',
             },
@@ -4361,7 +4595,23 @@ function makeGroupedPanel(baseId, panels) {
       content.replaceChildren(mountRoot);
       const childCtx = {
         ...ctx, root: mountRoot, signal, toolbarSlot, toolbarActions: actions, helpButton: help,
-        navigate(view) { return select(view); },
+        navigate(view) {
+          if (signal.aborted) return;
+          if (baseId !== 'deep-checkup' || !['hardware', 'mental-checkup'].includes(view)) return select(view);
+          const target = view === 'hardware' ? 'hardware' : 'persona';
+          if (hostPath && location) {
+            location.hash = `${hostPath}${target}?checkupView=${view}`;
+            return;
+          }
+          const label = target === 'hardware' ? (zh ? '运行健康' : 'Operational health') : (zh ? '心理健康' : 'Wellbeing');
+          const message = zh ? `请从顶部打开「${label}」页签。` : `Open the ${label} tab at the top.`;
+          if (ctx.ui?.toast) ctx.ui.toast(message);
+          else {
+            const notice = el('p', 'sc-prose', message);
+            notice.setAttribute('role', 'status');
+            mountRoot.prepend(notice);
+          }
+        },
         async invoke(method, args = []) {
           if (isHelp) method = ({ report: 'methodReport', text: 'methodText', refresh: 'methodRefresh' })[method] ?? method;
           return ctx.invoke(method, args);
